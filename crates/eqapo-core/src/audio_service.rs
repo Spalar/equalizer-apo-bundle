@@ -117,6 +117,9 @@ where
         .snapshot(device_id)
         .map_err(|_| AudioError::DeviceNotFound)?;
     let config_bytes = fs::read(config_path).unwrap_or_default();
+    if attach {
+        save_pre_attach_config(state_dir, device_id, &config_bytes)?;
+    }
     write_journal(state_dir, device_id, &snapshot, &config_bytes, attach)?;
     let result = (|| {
         if attach {
@@ -127,8 +130,11 @@ where
                 .map_err(|_| AudioError::WriteFailure)?;
         } else {
             registry.detach(device_id).map_err(AudioError::Other)?;
-            restore_config_bytes(config_path, &snapshot_config_or_current(state_dir, &config_bytes))
-                .map_err(|_| AudioError::WriteFailure)?;
+            restore_config_bytes(
+                config_path,
+                &pre_attach_config_or_current(state_dir, device_id, &config_bytes),
+            )
+            .map_err(|_| AudioError::WriteFailure)?;
         }
         AudioServiceRestarter::restart_audio_stack(host, device_id)?;
         registry
@@ -141,7 +147,10 @@ where
     })();
     match result {
         Ok(()) => {
-            let _ = fs::remove_file(journal_path(state_dir));
+            clear_journal(state_dir);
+            if !attach {
+                let _ = fs::remove_file(pre_attach_config_path(state_dir, device_id));
+            }
             Ok(())
         }
         Err(err) => {
@@ -151,8 +160,35 @@ where
     }
 }
 
-fn snapshot_config_or_current(state_dir: &Path, current: &[u8]) -> Vec<u8> {
-    fs::read(state_dir.join("pre-attach-config.txt")).unwrap_or_else(|_| current.to_vec())
+fn pre_attach_config_path(state_dir: &Path, device_id: &str) -> PathBuf {
+    let safe: String = device_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    state_dir.join(format!("pre-attach-{safe}.cfg"))
+}
+
+fn save_pre_attach_config(
+    state_dir: &Path,
+    device_id: &str,
+    config_bytes: &[u8],
+) -> Result<(), AudioError> {
+    fs::create_dir_all(state_dir).map_err(|e| AudioError::Other(e.to_string()))?;
+    let path = pre_attach_config_path(state_dir, device_id);
+    if !path.exists() {
+        fs::write(path, config_bytes).map_err(|_| AudioError::WriteFailure)?;
+    }
+    Ok(())
+}
+
+fn pre_attach_config_or_current(state_dir: &Path, device_id: &str, current: &[u8]) -> Vec<u8> {
+    fs::read(pre_attach_config_path(state_dir, device_id)).unwrap_or_else(|_| current.to_vec())
 }
 
 /// Recover from a journal. Tampered or user-writable journals cause zero writes.
@@ -177,7 +213,10 @@ where
         return Ok(());
     }
     let text = fs::read_to_string(&path).map_err(|e| AudioError::Other(e.to_string()))?;
-    let journal = parse_journal(&text).ok_or(AudioError::JournalRejected)?;
+    let mut journal = parse_journal(&text).ok_or(AudioError::JournalRejected)?;
+    if let Ok(bytes) = fs::read(state_dir.join("apply.journal.cfg")) {
+        journal.config_bytes = bytes;
+    }
     recover(
         registry,
         host,
@@ -205,6 +244,10 @@ where
         .map_err(AudioError::Other)?;
     restore_config_bytes(config_path, config_bytes).map_err(|_| AudioError::WriteFailure)?;
     let _ = host.restart_audio_stack(&snapshot.device_id);
+    registry
+        .restore(snapshot)
+        .map_err(AudioError::Other)?;
+    restore_config_bytes(config_path, config_bytes).map_err(|_| AudioError::WriteFailure)?;
     let read_cfg = fs::read(config_path).unwrap_or_default();
     let read_snap = registry.snapshot(&snapshot.device_id).ok();
     if read_cfg != config_bytes || read_snap.as_ref() != Some(snapshot) {
@@ -218,7 +261,7 @@ where
                 .into(),
         ));
     }
-    let _ = fs::remove_file(journal_path(state_dir));
+    clear_journal(state_dir);
     Ok(())
 }
 
@@ -226,7 +269,12 @@ fn journal_path(state_dir: &Path) -> PathBuf {
     state_dir.join("apply.journal")
 }
 
-fn write_journal(
+fn clear_journal(state_dir: &Path) {
+    let _ = fs::remove_file(journal_path(state_dir));
+    let _ = fs::remove_file(state_dir.join("apply.journal.cfg"));
+}
+
+pub(crate) fn write_journal(
     state_dir: &Path,
     device_id: &str,
     snapshot: &FxPropertiesSnapshot,
@@ -235,13 +283,18 @@ fn write_journal(
 ) -> Result<(), AudioError> {
     fs::create_dir_all(state_dir).map_err(|e| AudioError::Other(e.to_string()))?;
     let mut body = format!(
-        "device={}\nowner={}\nacl={}\nattached={}\nmode={}\nexpect={}\n",
+        "device={}\nowner={}\nacl={}\nattached={}\nmode={}\nexpect={}\nflags={}{}{}{}{}\n",
         device_id,
         snapshot.owner,
         snapshot.acl,
         snapshot.attached,
         snapshot.mode.as_str(),
-        expect_attached
+        expect_attached,
+        snapshot.flags.install_pre_mix as u8,
+        snapshot.flags.use_original_pre_mix as u8,
+        snapshot.flags.install_post_mix as u8,
+        snapshot.flags.use_original_post_mix as u8,
+        snapshot.flags.allow_silent_buffer_modification as u8
     );
     for (k, v) in &snapshot.values {
         body.push_str(&format!(
@@ -253,6 +306,8 @@ fn write_journal(
     body.push_str("config<<\n");
     body.push_str(&String::from_utf8_lossy(config_bytes));
     body.push_str("\n>>\n");
+    fs::write(state_dir.join("apply.journal.cfg"), config_bytes)
+        .map_err(|e| AudioError::Other(e.to_string()))?;
     fs::write(journal_path(state_dir), body).map_err(|e| AudioError::Other(e.to_string()))
 }
 
@@ -295,6 +350,15 @@ fn parse_journal(text: &str) -> Option<ApplyJournal> {
             mode = ApoMode::parse(v).unwrap_or(ApoMode::LfxGfx);
         } else if let Some(v) = line.strip_prefix("expect=") {
             expect_attached = v == "true";
+        } else if let Some(v) = line.strip_prefix("flags=") {
+            let bits: Vec<char> = v.chars().collect();
+            if bits.len() == 5 {
+                flags.install_pre_mix = bits[0] == '1';
+                flags.use_original_pre_mix = bits[1] == '1';
+                flags.install_post_mix = bits[2] == '1';
+                flags.use_original_post_mix = bits[3] == '1';
+                flags.allow_silent_buffer_modification = bits[4] == '1';
+            }
         } else if let Some(v) = line.strip_prefix("val ") {
             if let Some((k, val)) = v.split_once('=') {
                 values.insert(
@@ -326,4 +390,258 @@ fn parse_journal(text: &str) -> Option<ApplyJournal> {
         config_bytes: config.into_bytes(),
         expect_attached,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::EqConfig;
+    use crate::registry::{ApoMode, ApoRegistryBackend, AudioDevice, DeviceFlow};
+    use std::collections::BTreeMap;
+
+    #[derive(Clone)]
+    struct Mem {
+        inner: std::rc::Rc<std::cell::RefCell<MemInner>>,
+    }
+
+    struct MemInner {
+        devices: BTreeMap<String, FxPropertiesSnapshot>,
+        running: bool,
+        locks: u8,
+        uac: bool,
+    }
+
+    impl Mem {
+        fn new(inner: MemInner) -> Self {
+            Self {
+                inner: std::rc::Rc::new(std::cell::RefCell::new(inner)),
+            }
+        }
+    }
+
+    impl ApoRegistryBackend for Mem {
+        fn list_devices(&self) -> Vec<AudioDevice> {
+            let inner = self.inner.borrow();
+            inner
+                .devices
+                .keys()
+                .map(|id| AudioDevice {
+                    id: id.clone(),
+                    name: id.clone(),
+                    flow: DeviceFlow::Playback,
+                    is_default: true,
+                    attached: inner.devices[id].attached,
+                    mode: inner.devices[id].mode,
+                    flags: inner.devices[id].flags.clone(),
+                })
+                .collect()
+        }
+        fn snapshot(&self, device_id: &str) -> Result<FxPropertiesSnapshot, String> {
+            self.inner
+                .borrow()
+                .devices
+                .get(device_id)
+                .cloned()
+                .ok_or_else(|| "missing".into())
+        }
+        fn apply(
+            &mut self,
+            device_id: &str,
+            mode: ApoMode,
+            flags: &TroubleshootingFlags,
+        ) -> Result<(), String> {
+            let mut inner = self.inner.borrow_mut();
+            let snap = inner.devices.get_mut(device_id).ok_or("missing")?;
+            crate::registry::apply_mode_values(&mut snap.values, mode, flags);
+            snap.attached = true;
+            snap.mode = mode;
+            snap.flags = flags.clone();
+            Ok(())
+        }
+        fn restore(&mut self, snapshot: &FxPropertiesSnapshot) -> Result<(), String> {
+            self.inner
+                .borrow_mut()
+                .devices
+                .insert(snapshot.device_id.clone(), snapshot.clone());
+            Ok(())
+        }
+        fn verify_hook(&self, device_id: &str, attached: bool) -> Result<(), String> {
+            match self.inner.borrow().devices.get(device_id) {
+                Some(s) if s.attached == attached => Ok(()),
+                _ => Err("hook".into()),
+            }
+        }
+        fn detach(&mut self, device_id: &str) -> Result<(), String> {
+            let mut inner = self.inner.borrow_mut();
+            let snap = inner.devices.get_mut(device_id).ok_or("missing")?;
+            snap.attached = false;
+            Ok(())
+        }
+    }
+
+    impl AudioHost for Mem {
+        fn restart_audio_stack(&mut self, _device_id: &str) -> Result<(), AudioError> {
+            let mut inner = self.inner.borrow_mut();
+            if inner.locks > 0 {
+                inner.locks -= 1;
+                return Err(AudioError::ServiceLocked);
+            }
+            inner.running = true;
+            Ok(())
+        }
+        fn services_running(&self) -> bool {
+            self.inner.borrow().running
+        }
+        fn apo_loaded(&self, device_id: &str) -> bool {
+            self.inner
+                .borrow()
+                .devices
+                .get(device_id)
+                .map(|s| s.attached)
+                .unwrap_or(false)
+        }
+        fn device_present(&self, device_id: &str) -> bool {
+            self.inner.borrow().devices.contains_key(device_id)
+        }
+        fn uac_allowed(&mut self) -> Result<(), AudioError> {
+            if self.inner.borrow().uac {
+                Ok(())
+            } else {
+                Err(AudioError::UacCancelled)
+            }
+        }
+    }
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "eqapo-audio-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn seeded() -> (Mem, PathBuf, PathBuf) {
+        let dir = temp_dir();
+        let config = dir.join("config.txt");
+        fs::write(&config, b"original-bytes\n").unwrap();
+        let mut values = BTreeMap::new();
+        values.insert(crate::registry::LFX.into(), Some("orig-lfx".into()));
+        let snap = FxPropertiesSnapshot {
+            device_id: "AI-01".into(),
+            values,
+            owner: "Administrators".into(),
+            acl: "admin-write".into(),
+            attached: false,
+            mode: ApoMode::LfxGfx,
+            flags: TroubleshootingFlags {
+                install_pre_mix: false,
+                use_original_pre_mix: true,
+                install_post_mix: true,
+                use_original_post_mix: false,
+                allow_silent_buffer_modification: true,
+            },
+        };
+        let mut devices = BTreeMap::new();
+        devices.insert("AI-01".into(), snap);
+        (
+            Mem::new(MemInner {
+                devices,
+                running: true,
+                locks: 0,
+                uac: true,
+            }),
+            config,
+            dir,
+        )
+    }
+
+    #[test]
+    fn apply_with_rollback_detach_restores_pre_attach_config() {
+        let (mut registry, config, dir) = seeded();
+        let mut host = registry.clone();
+        apply_with_rollback(
+            &mut registry,
+            &mut host,
+            &config,
+            &dir,
+            "AI-01",
+            ApoMode::LfxGfx,
+            &TroubleshootingFlags::default(),
+            true,
+            &EqConfig::flat_15(),
+        )
+        .unwrap();
+        apply_with_rollback(
+            &mut registry,
+            &mut host,
+            &config,
+            &dir,
+            "AI-01",
+            ApoMode::LfxGfx,
+            &TroubleshootingFlags::default(),
+            false,
+            &EqConfig::flat_15(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&config).unwrap(), b"original-bytes\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restarter_retries_locks_three_times() {
+        let mut devices = BTreeMap::new();
+        devices.insert(
+            "AI-01".into(),
+            FxPropertiesSnapshot {
+                device_id: "AI-01".into(),
+                values: BTreeMap::new(),
+                owner: "Administrators".into(),
+                acl: "admin-write".into(),
+                attached: true,
+                mode: ApoMode::LfxGfx,
+                flags: TroubleshootingFlags::default(),
+            },
+        );
+        let mut host = Mem::new(MemInner {
+            devices,
+            running: true,
+            locks: 3,
+            uac: true,
+        });
+        let err = AudioServiceRestarter::restart_audio_stack(&mut host, "AI-01").unwrap_err();
+        assert_eq!(err, AudioError::ServiceLocked);
+        assert_eq!(host.inner.borrow().locks, 0);
+    }
+
+    #[test]
+    fn recover_from_journal_restores_flags_and_config() {
+        let (mut registry, config, dir) = seeded();
+        let snap = registry.snapshot("AI-01").unwrap();
+        write_journal(&dir, "AI-01", &snap, b"original-bytes\n", true).unwrap();
+        {
+            let mut inner = registry.inner.borrow_mut();
+            inner.devices.get_mut("AI-01").unwrap().attached = true;
+            inner.devices.get_mut("AI-01").unwrap().flags = TroubleshootingFlags::default();
+        }
+        fs::write(&config, b"changed\n").unwrap();
+        let mut host = registry.clone();
+        recover_from_journal(
+            &mut registry,
+            &mut host,
+            &config,
+            &dir,
+            "Administrators",
+            "admin-write",
+            false,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&config).unwrap(), b"original-bytes\n");
+        assert_eq!(registry.snapshot("AI-01").unwrap().flags, snap.flags);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

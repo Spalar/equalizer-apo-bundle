@@ -60,6 +60,11 @@ impl<H: WizardHost> AutoWizard<H> {
         }
     }
 
+    /// Continue a session that was stored between requests.
+    pub fn resume(host: H, session: Option<WizardSession>) -> Self {
+        Self { host, session }
+    }
+
     pub fn session(&self) -> Option<&WizardSession> {
         self.session.as_ref()
     }
@@ -182,5 +187,58 @@ impl<H: WizardHost> AutoWizard<H> {
             Some(_) => Err(AudioError::Other("The Auto Wizard is not waiting for an answer.".into())),
             None => Err(AudioError::Other("The Auto Wizard is not running.".into())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::ApoMode;
+
+    struct Host {
+        present: bool,
+        restored: bool,
+        modes: Vec<ApoMode>,
+        fail_all: bool,
+    }
+
+    impl WizardHost for Host {
+        fn snapshot_pre_wizard(&mut self, _device_id: &str) -> Result<(), AudioError> {
+            Ok(())
+        }
+        fn apply_mode(&mut self, _device_id: &str, mode: ApoMode) -> Result<(), AudioError> {
+            self.modes.push(mode);
+            Ok(())
+        }
+        fn play_ab(&mut self, _device_id: &str, _eq_on: bool) -> Result<(), AudioError> {
+            Ok(())
+        }
+        fn restore_pre_wizard(&mut self) -> Result<(), AudioError> {
+            self.restored = true;
+            Ok(())
+        }
+        fn device_present(&self, _device_id: &str) -> bool {
+            self.present
+        }
+        fn force_all_modes_fail(&self) -> bool {
+            self.fail_all
+        }
+    }
+
+    #[test]
+    fn auto_wizard_cycles_and_cancel_restores() {
+        let mut wiz = AutoWizard::new(Host {
+            present: true,
+            restored: false,
+            modes: Vec::new(),
+            fail_all: false,
+        });
+        wiz.start("AI-01").unwrap();
+        assert_eq!(wiz.host().modes, vec![ApoMode::LfxGfx]);
+        wiz.report_not_heard().unwrap();
+        assert_eq!(wiz.host().modes, vec![ApoMode::LfxGfx, ApoMode::SfxEfx]);
+        wiz.cancel().unwrap();
+        assert!(wiz.host().restored);
+        assert_eq!(wiz.session().unwrap().phase, WizardPhase::Restored);
     }
 }
