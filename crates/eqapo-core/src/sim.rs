@@ -1,17 +1,19 @@
 //! In-process simulator backend, fixtures, and the seven injectable faults.
 
-use crate::audio_service::{AudioError, AudioHost};
+use crate::audio_service::{
+    apply_with_rollback, recover_from_journal, write_journal, AudioError, AudioHost,
+};
 use crate::config::{
     atomic_write_config, parse_config, restore_config_bytes, serialize_config, EqConfig,
 };
 use crate::json::{self, Json};
 use crate::logging::JsonLogger;
 use crate::registry::{
-    apply_mode_values, restore_storage_allowed, ApoMode, ApoRegistryBackend, AudioDevice,
-    DeviceFlow, FxPropertiesSnapshot, TroubleshootingFlags, CHILD_GFX, CHILD_LFX, EFX, GFX, LFX,
-    MFX, SFX,
+    apply_mode_values, ApoMode, ApoRegistryBackend, AudioDevice, DeviceFlow, FxPropertiesSnapshot,
+    TroubleshootingFlags, CHILD_GFX, CHILD_LFX, EFX, GFX, LFX, MFX, SFX,
 };
-use crate::wizard::WizardPhase;
+use crate::wizard::{AutoWizard, WizardHost, WizardPhase, WizardSession};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
@@ -109,14 +111,6 @@ struct InstallerState {
 }
 
 #[derive(Clone, Debug)]
-struct WizardState {
-    device_id: String,
-    mode_index: usize,
-    phase: WizardPhase,
-    error: Option<String>,
-}
-
-#[derive(Clone, Debug)]
 struct SavedWorld {
     devices: BTreeMap<String, DeviceState>,
     eq: EqConfig,
@@ -130,6 +124,7 @@ struct SimState {
     config_path: PathBuf,
     state_dir: PathBuf,
     devices: BTreeMap<String, DeviceState>,
+    removed: BTreeMap<String, DeviceState>,
     eq: EqConfig,
     services_running: bool,
     faults: BTreeSet<Fault>,
@@ -138,7 +133,7 @@ struct SimState {
     trace: Vec<String>,
     tray: TrayState,
     installer: InstallerState,
-    wizard: Option<WizardState>,
+    wizard: Option<WizardSession>,
     pre_wizard: Option<SavedWorld>,
     pre_attach: BTreeMap<String, SavedAttach>,
     journal_owner: String,
@@ -325,6 +320,106 @@ impl Default for SimEngine {
     }
 }
 
+struct SimHandle<'a> {
+    cell: &'a RefCell<SimState>,
+}
+
+impl ApoRegistryBackend for SimHandle<'_> {
+    fn list_devices(&self) -> Vec<AudioDevice> {
+        ApoRegistryBackend::list_devices(&*self.cell.borrow())
+    }
+    fn snapshot(&self, device_id: &str) -> Result<FxPropertiesSnapshot, String> {
+        ApoRegistryBackend::snapshot(&*self.cell.borrow(), device_id)
+    }
+    fn apply(
+        &mut self,
+        device_id: &str,
+        mode: ApoMode,
+        flags: &TroubleshootingFlags,
+    ) -> Result<(), String> {
+        ApoRegistryBackend::apply(&mut *self.cell.borrow_mut(), device_id, mode, flags)
+    }
+    fn restore(&mut self, snapshot: &FxPropertiesSnapshot) -> Result<(), String> {
+        ApoRegistryBackend::restore(&mut *self.cell.borrow_mut(), snapshot)
+    }
+    fn verify_hook(&self, device_id: &str, attached: bool) -> Result<(), String> {
+        ApoRegistryBackend::verify_hook(&*self.cell.borrow(), device_id, attached)
+    }
+    fn detach(&mut self, device_id: &str) -> Result<(), String> {
+        ApoRegistryBackend::detach(&mut *self.cell.borrow_mut(), device_id)
+    }
+}
+
+impl AudioHost for SimHandle<'_> {
+    fn restart_audio_stack(&mut self, device_id: &str) -> Result<(), AudioError> {
+        AudioHost::restart_audio_stack(&mut *self.cell.borrow_mut(), device_id)
+    }
+    fn services_running(&self) -> bool {
+        AudioHost::services_running(&*self.cell.borrow())
+    }
+    fn apo_loaded(&self, device_id: &str) -> bool {
+        AudioHost::apo_loaded(&*self.cell.borrow(), device_id)
+    }
+    fn device_present(&self, device_id: &str) -> bool {
+        AudioHost::device_present(&*self.cell.borrow(), device_id)
+    }
+    fn uac_allowed(&mut self) -> Result<(), AudioError> {
+        AudioHost::uac_allowed(&mut *self.cell.borrow_mut())
+    }
+}
+
+impl WizardHost for SimHandle<'_> {
+    fn snapshot_pre_wizard(&mut self, _device_id: &str) -> Result<(), AudioError> {
+        let mut state = self.cell.borrow_mut();
+        state.pre_wizard = Some(state.save_world());
+        Ok(())
+    }
+    fn apply_mode(&mut self, device_id: &str, mode: ApoMode) -> Result<(), AudioError> {
+        let (config_path, state_dir, eq, write_failure) = {
+            let state = self.cell.borrow();
+            (
+                state.config_path.clone(),
+                state.state_dir.clone(),
+                state.eq.clone(),
+                state.faults.contains(&Fault::WriteFailure),
+            )
+        };
+        if write_failure {
+            return Err(AudioError::WriteFailure);
+        }
+        let mut registry = SimHandle { cell: self.cell };
+        let mut host = SimHandle { cell: self.cell };
+        apply_with_rollback(
+            &mut registry,
+            &mut host,
+            &config_path,
+            &state_dir,
+            device_id,
+            mode,
+            &TroubleshootingFlags::default(),
+            true,
+            &eq,
+        )
+    }
+    fn play_ab(&mut self, device_id: &str, eq_on: bool) -> Result<(), AudioError> {
+        let mut state = self.cell.borrow_mut();
+        state.trace.push(format!(
+            "wizard play {device_id} {}",
+            if eq_on { "eq" } else { "bypass" }
+        ));
+        Ok(())
+    }
+    fn restore_pre_wizard(&mut self) -> Result<(), AudioError> {
+        self.cell.borrow_mut().restore_world()
+    }
+    fn device_present(&self, device_id: &str) -> bool {
+        AudioHost::device_present(&*self.cell.borrow(), device_id)
+    }
+    fn force_all_modes_fail(&self) -> bool {
+        self.cell.borrow().faults.contains(&Fault::AllModesFail)
+    }
+}
+
 impl SimState {
     fn blank(root: PathBuf) -> Self {
         Self {
@@ -334,6 +429,7 @@ impl SimState {
             logger: JsonLogger::new(root.join("logs")),
             root,
             devices: BTreeMap::new(),
+            removed: BTreeMap::new(),
             eq: EqConfig::flat_15(),
             services_running: true,
             faults: BTreeSet::new(),
@@ -356,6 +452,7 @@ impl SimState {
         fs::create_dir_all(&self.state_dir).map_err(|e| e.to_string())?;
         self.fixture = fixture;
         self.devices.clear();
+        self.removed.clear();
         self.faults.clear();
         self.lock_failures_left = 0;
         self.lock_attempts = 0;
@@ -415,45 +512,33 @@ impl SimState {
         flags: TroubleshootingFlags,
         attach: bool,
     ) -> Result<Json, AudioError> {
-        if !self.devices.contains_key(device_id) {
-            return Err(AudioError::DeviceNotFound);
+        if self.faults.contains(&Fault::WriteFailure) && attach {
+            self.trace.push("write_failure".into());
+            return Err(AudioError::WriteFailure);
         }
-        self.uac_allowed()?;
-        let saved_device = self.devices.get(device_id).cloned();
-        let snapshot = self.snapshot_device(device_id)?;
-        let config_bytes = fs::read(&self.config_path).unwrap_or_default();
-        if attach {
-            self.pre_attach.entry(device_id.to_string()).or_insert(SavedAttach {
-                snapshot: snapshot.clone(),
-                config_bytes: config_bytes.clone(),
-            });
-        }
-        self.write_journal(device_id, &snapshot, &config_bytes, attach)?;
-        let outcome = (|| {
-            if attach {
-                self.apply_fx(device_id, mode, &flags)?;
-                if self.faults.contains(&Fault::WriteFailure) {
-                    return Err(AudioError::WriteFailure);
-                }
-                atomic_write_config(&self.config_path, &self.eq, &self.state_dir)
-                    .map_err(|_| AudioError::WriteFailure)?;
-            } else {
-                self.detach_fx(device_id)?;
-                if let Some(saved) = self.pre_attach.get(device_id) {
-                    restore_config_bytes(&self.config_path, &saved.config_bytes)
-                        .map_err(|_| AudioError::WriteFailure)?;
-                    self.eq = parse_config(&String::from_utf8_lossy(&saved.config_bytes));
-                }
-            }
-            self.restart_with_retries(device_id)?;
-            self.verify_hook(device_id, attach)?;
-            Ok(())
-        })();
+        let config_path = self.config_path.clone();
+        let state_dir = self.state_dir.clone();
+        let eq = self.eq.clone();
+        let outcome = self.with_backends(|registry, host| {
+            apply_with_rollback(
+                registry,
+                host,
+                &config_path,
+                &state_dir,
+                device_id,
+                mode,
+                &flags,
+                attach,
+                &eq,
+            )
+        });
         match outcome {
             Ok(()) => {
-                let _ = fs::remove_file(self.state_dir.join("apply.journal"));
                 if !attach {
                     self.pre_attach.remove(device_id);
+                    self.eq = parse_config(&String::from_utf8_lossy(
+                        &fs::read(&self.config_path).unwrap_or_default(),
+                    ));
                 }
                 self.trace.push(format!(
                     "apply {} {}",
@@ -464,13 +549,9 @@ impl SimState {
                 Ok(self.devices_json())
             }
             Err(err) => {
-                if !matches!(err, AudioError::UacCancelled) {
-                    if let Some(device) = saved_device {
-                        self.devices.insert(device_id.to_string(), device);
-                    }
-                    let _ = self.restore_snapshot(&snapshot, &config_bytes);
-                    self.services_running = true;
-                }
+                self.eq = parse_config(&String::from_utf8_lossy(
+                    &fs::read(&self.config_path).unwrap_or_default(),
+                ));
                 self.trace.push(format!("apply error {}", err.message()));
                 Err(err)
             }
@@ -478,146 +559,110 @@ impl SimState {
     }
 
     fn wizard_action(&mut self, action: &str, device_id: Option<&str>) -> Result<Json, AudioError> {
-        match action {
-            "start" => {
-                let id = device_id.ok_or(AudioError::DeviceNotFound)?.to_string();
-                if id.len() > 256 {
-                    return Err(AudioError::Other("device id is too long".into()));
-                }
-                if !self.devices.contains_key(&id) {
-                    return Err(AudioError::DeviceNotFound);
-                }
-                if self.devices.get(&id).map(|d| d.info.flow) != Some(DeviceFlow::Playback) {
-                    return Err(AudioError::Other(
-                        "The Auto Wizard needs a playback device.".into(),
-                    ));
-                }
-                self.pre_wizard = Some(self.save_world());
-                self.wizard = Some(WizardState {
-                    device_id: id.clone(),
-                    mode_index: 0,
-                    phase: WizardPhase::Bypass,
-                    error: None,
-                });
-                self.enter_wizard_mode()
+        if action == "start" {
+            let id = device_id.ok_or(AudioError::DeviceNotFound)?;
+            if id.len() > 256 {
+                return Err(AudioError::Other("device id is too long".into()));
             }
-            "confirm_heard" => {
-                if self.faults.contains(&Fault::AllModesFail) {
-                    return self.wizard_not_heard();
-                }
-                let session = self
-                    .wizard
-                    .as_mut()
-                    .ok_or_else(|| AudioError::Other("The Auto Wizard is not running.".into()))?;
-                session.phase = WizardPhase::Saved;
-                self.trace.push("wizard saved".into());
-                Ok(self.wizard_json())
+            if !self.devices.contains_key(id) {
+                return Err(AudioError::DeviceNotFound);
             }
-            "report_not_heard" => self.wizard_not_heard(),
-            "cancel" => {
-                if self.wizard.is_none() {
-                    return Err(AudioError::Other("The Auto Wizard is not running.".into()));
-                }
-                self.restore_world()?;
-                if let Some(session) = self.wizard.as_mut() {
-                    session.phase = WizardPhase::Restored;
-                    session.error = None;
-                }
-                self.trace.push("wizard cancel".into());
-                Ok(self.wizard_json())
+            if self.devices.get(id).map(|d| d.info.flow) != Some(DeviceFlow::Playback) {
+                return Err(AudioError::Other(
+                    "The Auto Wizard needs a playback device.".into(),
+                ));
             }
+        }
+        let session = self.wizard.clone();
+        let outcome = self.with_wizard(session, |wiz| match action {
+            "start" => wiz.start(device_id.unwrap_or("")),
+            "confirm_heard" => wiz.confirm_heard(),
+            "report_not_heard" => wiz.report_not_heard(),
+            "cancel" => wiz.cancel(),
             _ => Err(AudioError::Other("Unknown wizard action.".into())),
-        }
-    }
-
-    fn wizard_not_heard(&mut self) -> Result<Json, AudioError> {
-        let next = self
-            .wizard
-            .as_ref()
-            .ok_or_else(|| AudioError::Other("The Auto Wizard is not running.".into()))?
-            .mode_index
-            + 1;
-        if next >= ApoMode::wizard_order().len() {
-            self.restore_world()?;
-            if let Some(session) = self.wizard.as_mut() {
-                session.phase = WizardPhase::Failed;
-                session.error = Some(
-                    "None of the equalizer modes produced a difference. Previous settings were restored."
-                        .into(),
-                );
+        });
+        match outcome {
+            Ok(session) => {
+                if session.phase == WizardPhase::Saved {
+                    self.trace.push("wizard saved".into());
+                } else if session.phase == WizardPhase::Restored {
+                    self.trace.push("wizard cancel".into());
+                } else if session.phase == WizardPhase::Failed {
+                    self.trace.push("wizard exhausted".into());
+                } else {
+                    self.logger.log(
+                        "wizard_step",
+                        json::s(ApoMode::wizard_order()[session.mode_index.min(2)].as_str()),
+                    );
+                }
+                self.wizard = Some(session);
+                Ok(self.wizard_json())
             }
-            self.trace.push("wizard exhausted".into());
-            return Ok(self.wizard_json());
-        }
-        if let Some(session) = self.wizard.as_mut() {
-            session.mode_index = next;
-        }
-        self.enter_wizard_mode()
-    }
-
-    fn enter_wizard_mode(&mut self) -> Result<Json, AudioError> {
-        let (id, mode) = {
-            let session = self.wizard.as_ref().unwrap();
-            (
-                session.device_id.clone(),
-                ApoMode::wizard_order()[session.mode_index],
-            )
-        };
-        if !self.devices.contains_key(&id) {
-            self.restore_world()?;
-            return Err(AudioError::EndpointRemoved);
-        }
-        self.apply_device(&id, mode, TroubleshootingFlags::default(), true)?;
-        self.trace.push(format!("wizard play {id} bypass"));
-        self.trace.push(format!("wizard play {id} eq"));
-        self.logger.log("wizard_step", json::s(mode.as_str()));
-        if !self.devices.contains_key(&id) {
-            self.restore_world()?;
-            if let Some(session) = self.wizard.as_mut() {
-                session.phase = WizardPhase::Failed;
-                session.error = Some(AudioError::EndpointRemoved.message());
+            Err(err) => {
+                self.trace.push(format!("wizard error {}", err.message()));
+                Err(err)
             }
-            return Err(AudioError::EndpointRemoved);
         }
-        if let Some(session) = self.wizard.as_mut() {
-            session.phase = WizardPhase::Eq;
-        }
-        Ok(self.wizard_json())
     }
 
     fn interrupt_apply(&mut self, device_id: &str) -> Result<(), AudioError> {
         let snapshot = self.snapshot_device(device_id)?;
         let bytes = fs::read(&self.config_path).unwrap_or_default();
-        self.write_journal(device_id, &snapshot, &bytes, true)?;
+        write_journal(&self.state_dir, device_id, &snapshot, &bytes, true)?;
         self.apply_fx(device_id, ApoMode::SfxEfx, &TroubleshootingFlags::default())?;
         self.trace.push("interrupted".into());
         Ok(())
     }
 
     fn recover_journal(&mut self) -> Result<(), AudioError> {
-        if !restore_storage_allowed(&self.journal_owner, &self.journal_acl, self.journal_reparse) {
-            return Err(AudioError::JournalRejected);
-        }
-        let path = self.state_dir.join("apply.journal");
-        if !path.exists() {
-            return Ok(());
-        }
-        let text = fs::read_to_string(&path).map_err(|e| AudioError::Other(e.to_string()))?;
-        let (device_id, snapshot, _) = parse_journal(&text).ok_or(AudioError::JournalRejected)?;
-        let config_bytes = fs::read(self.state_dir.join("apply.journal.cfg"))
-            .map_err(|_| AudioError::JournalRejected)?;
-        self.restore_snapshot(&snapshot, &config_bytes)?;
-        let _ = self.restart_audio_stack(&device_id);
-        self.services_running = true;
-        let read_cfg = fs::read(&self.config_path).unwrap_or_default();
-        let read_snap = self.snapshot_device(&device_id).ok();
-        if read_cfg != config_bytes || read_snap.as_ref() != Some(&snapshot) {
-            return Err(AudioError::Other(
-                "Recovery was incomplete; the journal was kept.".into(),
-            ));
-        }
-        let _ = fs::remove_file(path);
+        let config_path = self.config_path.clone();
+        let state_dir = self.state_dir.clone();
+        let owner = self.journal_owner.clone();
+        let acl = self.journal_acl.clone();
+        let reparse = self.journal_reparse;
+        self.with_backends(|registry, host| {
+            recover_from_journal(
+                registry,
+                host,
+                &config_path,
+                &state_dir,
+                &owner,
+                &acl,
+                reparse,
+            )
+        })?;
+        self.eq = parse_config(&String::from_utf8_lossy(
+            &fs::read(&self.config_path).unwrap_or_default(),
+        ));
         Ok(())
+    }
+
+    fn with_backends<T>(
+        &mut self,
+        f: impl FnOnce(&mut SimHandle<'_>, &mut SimHandle<'_>) -> T,
+    ) -> T {
+        let taken = std::mem::replace(self, SimState::blank(self.root.clone()));
+        let cell = RefCell::new(taken);
+        let mut registry = SimHandle { cell: &cell };
+        let mut host = SimHandle { cell: &cell };
+        let out = f(&mut registry, &mut host);
+        *self = cell.into_inner();
+        out
+    }
+
+    fn with_wizard<T>(
+        &mut self,
+        session: Option<WizardSession>,
+        f: impl FnOnce(&mut AutoWizard<SimHandle<'_>>) -> T,
+    ) -> T {
+        let taken = std::mem::replace(self, SimState::blank(self.root.clone()));
+        let cell = RefCell::new(taken);
+        let mut wiz = AutoWizard::resume(SimHandle { cell: &cell }, session);
+        let out = f(&mut wiz);
+        let session = wiz.session().cloned();
+        *self = cell.into_inner();
+        self.wizard = session;
+        out
     }
 
     fn installer_start(&mut self) -> Result<Json, AudioError> {
@@ -670,14 +715,7 @@ impl SimState {
         snapshot: &FxPropertiesSnapshot,
         config_bytes: &[u8],
     ) -> Result<(), AudioError> {
-        if let Some(dev) = self.devices.get_mut(&snapshot.device_id) {
-            dev.values = snapshot.values.clone();
-            dev.owner = snapshot.owner.clone();
-            dev.acl = snapshot.acl.clone();
-            dev.info.attached = snapshot.attached;
-            dev.info.mode = snapshot.mode;
-            dev.info.flags = snapshot.flags.clone();
-        }
+        let _ = ApoRegistryBackend::restore(self, snapshot);
         restore_config_bytes(&self.config_path, config_bytes).map_err(|_| AudioError::WriteFailure)?;
         self.eq = parse_config(&String::from_utf8_lossy(config_bytes));
         Ok(())
@@ -705,10 +743,18 @@ impl SimState {
         mode: ApoMode,
         flags: &TroubleshootingFlags,
     ) -> Result<(), AudioError> {
+        let originals = self
+            .pre_attach
+            .get(device_id)
+            .map(|saved| saved.snapshot.values.clone())
+            .or_else(|| original_values_for(device_id, self.fixture).map(|item| item.0));
         let dev = self
             .devices
             .get_mut(device_id)
             .ok_or(AudioError::DeviceNotFound)?;
+        if let Some(values) = originals {
+            dev.values = values;
+        }
         apply_mode_values(&mut dev.values, mode, flags);
         dev.info.attached = true;
         dev.info.mode = mode;
@@ -741,56 +787,6 @@ impl SimState {
             Some(_) => Err(AudioError::VerificationFailed),
             None => Err(AudioError::EndpointRemoved),
         }
-    }
-
-    fn restart_with_retries(&mut self, device_id: &str) -> Result<(), AudioError> {
-        self.uac_allowed()?;
-        if !self.devices.contains_key(device_id) {
-            return Err(AudioError::EndpointRemoved);
-        }
-        for _ in 0..3 {
-            match self.restart_audio_stack(device_id) {
-                Ok(()) => return Ok(()),
-                Err(AudioError::ServiceLocked) => continue,
-                Err(other) => return Err(other),
-            }
-        }
-        Err(AudioError::ServiceLocked)
-    }
-
-    fn write_journal(
-        &self,
-        device_id: &str,
-        snapshot: &FxPropertiesSnapshot,
-        config_bytes: &[u8],
-        expect_attached: bool,
-    ) -> Result<(), AudioError> {
-        fs::create_dir_all(&self.state_dir).map_err(|e| AudioError::Other(e.to_string()))?;
-        let mut body = format!(
-            "device={}\nowner={}\nacl={}\nattached={}\nmode={}\nexpect={}\nflags={}{}{}{}{}\n",
-            device_id,
-            snapshot.owner,
-            snapshot.acl,
-            snapshot.attached,
-            snapshot.mode.as_str(),
-            expect_attached,
-            snapshot.flags.install_pre_mix as u8,
-            snapshot.flags.use_original_pre_mix as u8,
-            snapshot.flags.install_post_mix as u8,
-            snapshot.flags.use_original_post_mix as u8,
-            snapshot.flags.allow_silent_buffer_modification as u8
-        );
-        for (k, v) in &snapshot.values {
-            body.push_str(&format!(
-                "val {}={}\n",
-                k,
-                v.clone().unwrap_or_else(|| "<absent>".into())
-            ));
-        }
-        fs::write(self.state_dir.join("apply.journal.cfg"), config_bytes)
-            .map_err(|e| AudioError::Other(e.to_string()))?;
-        fs::write(self.state_dir.join("apply.journal"), body)
-            .map_err(|e| AudioError::Other(e.to_string()))
     }
 
     fn snapshot_json(&self) -> Json {
@@ -942,10 +938,26 @@ impl ApoRegistryBackend for SimState {
         mode: ApoMode,
         flags: &TroubleshootingFlags,
     ) -> Result<(), String> {
+        if !self.pre_attach.contains_key(device_id) {
+            let snapshot = self.snapshot_device(device_id).map_err(|e| e.message())?;
+            let config_bytes = fs::read(&self.config_path).unwrap_or_default();
+            self.pre_attach.insert(
+                device_id.to_string(),
+                SavedAttach {
+                    snapshot,
+                    config_bytes,
+                },
+            );
+        }
         self.apply_fx(device_id, mode, flags).map_err(|e| e.message())
     }
 
     fn restore(&mut self, snapshot: &FxPropertiesSnapshot) -> Result<(), String> {
+        if !self.devices.contains_key(&snapshot.device_id) {
+            if let Some(dev) = self.removed.remove(&snapshot.device_id) {
+                self.devices.insert(snapshot.device_id.clone(), dev);
+            }
+        }
         if let Some(dev) = self.devices.get_mut(&snapshot.device_id) {
             dev.values = snapshot.values.clone();
             dev.owner = snapshot.owner.clone();
@@ -980,7 +992,9 @@ impl AudioHost for SimState {
         }
         self.services_running = true;
         if self.faults.contains(&Fault::EndpointRemoved) {
-            self.devices.remove(device_id);
+            if let Some(dev) = self.devices.remove(device_id) {
+                self.removed.insert(device_id.to_string(), dev);
+            }
             return Err(AudioError::EndpointRemoved);
         }
         Ok(())
@@ -1127,82 +1141,6 @@ fn unique_stamp() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0)
-}
-
-fn parse_journal(text: &str) -> Option<(String, FxPropertiesSnapshot, Vec<u8>)> {
-    let mut device_id = String::new();
-    let mut owner = String::new();
-    let mut acl = String::new();
-    let mut attached = false;
-    let mut mode = ApoMode::LfxGfx;
-    let mut flags = TroubleshootingFlags::default();
-    let mut values = BTreeMap::new();
-    let mut in_config = false;
-    let mut config = String::new();
-    for line in text.lines() {
-        if in_config {
-            if line == ">>" {
-                in_config = false;
-            } else {
-                if !config.is_empty() {
-                    config.push('\n');
-                }
-                config.push_str(line);
-            }
-            continue;
-        }
-        if line == "config<<" {
-            in_config = true;
-            continue;
-        }
-        if let Some(v) = line.strip_prefix("device=") {
-            device_id = v.into();
-        } else if let Some(v) = line.strip_prefix("owner=") {
-            owner = v.into();
-        } else if let Some(v) = line.strip_prefix("acl=") {
-            acl = v.into();
-        } else if let Some(v) = line.strip_prefix("attached=") {
-            attached = v == "true";
-        } else if let Some(v) = line.strip_prefix("mode=") {
-            mode = ApoMode::parse(v).unwrap_or(ApoMode::LfxGfx);
-        } else if let Some(v) = line.strip_prefix("flags=") {
-            let bits: Vec<char> = v.chars().collect();
-            if bits.len() == 5 {
-                flags.install_pre_mix = bits[0] == '1';
-                flags.use_original_pre_mix = bits[1] == '1';
-                flags.install_post_mix = bits[2] == '1';
-                flags.use_original_post_mix = bits[3] == '1';
-                flags.allow_silent_buffer_modification = bits[4] == '1';
-            }
-        } else if let Some(v) = line.strip_prefix("val ") {
-            if let Some((k, val)) = v.split_once('=') {
-                values.insert(
-                    k.to_string(),
-                    if val == "<absent>" {
-                        None
-                    } else {
-                        Some(val.to_string())
-                    },
-                );
-            }
-        }
-    }
-    if device_id.is_empty() {
-        return None;
-    }
-    Some((
-        device_id.clone(),
-        FxPropertiesSnapshot {
-            device_id,
-            values,
-            owner,
-            acl,
-            attached,
-            mode,
-            flags,
-        },
-        config.into_bytes(),
-    ))
 }
 
 /// Convert EqConfig to the HTTP JSON shape.

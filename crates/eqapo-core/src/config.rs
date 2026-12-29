@@ -314,11 +314,12 @@ fn parse_filter(line: &str) -> Option<Band> {
 }
 
 fn strip_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
-    if line.len() >= prefix.len() && line[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(line[prefix.len()..].trim())
-    } else {
-        None
+    if let Some(head) = line.get(..prefix.len()) {
+        if head.eq_ignore_ascii_case(prefix) {
+            return Some(line[prefix.len()..].trim());
+        }
     }
+    None
 }
 
 /// Serialize managed directives and keep unrelated original lines.
@@ -391,12 +392,21 @@ pub fn atomic_write_config(path: &Path, cfg: &EqConfig, backup_dir: &Path) -> io
         file.write_all(next.as_bytes())?;
         file.sync_all()?;
     }
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        let _ = fs::write(path, &original);
+    replace_file(&tmp, path, &original)?;
+    Ok(started.elapsed().as_millis())
+}
+
+/// Replace `path` with `tmp`. Windows cannot rename over an existing file.
+fn replace_file(tmp: &Path, path: &Path, original: &[u8]) -> io::Result<()> {
+    if path.exists() {
+        fs::remove_file(path)?;
+    }
+    if let Err(err) = fs::rename(tmp, path) {
+        let _ = fs::remove_file(tmp);
+        let _ = fs::write(path, original);
         return Err(err);
     }
-    Ok(started.elapsed().as_millis())
+    Ok(())
 }
 
 fn tmp_path(path: &Path) -> PathBuf {
@@ -408,10 +418,10 @@ fn tmp_path(path: &Path) -> PathBuf {
 /// Restore previously saved config bytes. Failure leaves the current file.
 pub fn restore_config_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let original = fs::read(path).unwrap_or_default();
     let tmp = tmp_path(path);
     fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    replace_file(&tmp, path, &original)
 }
 
 #[cfg(test)]
@@ -430,5 +440,39 @@ mod tests {
         assert_eq!(cfg.preamp, 30.0);
         assert_eq!(cfg.bands[0].gain, 30.0);
         assert_eq!(cfg.bands[1].gain, -30.0);
+    }
+
+    #[test]
+    fn parse_and_serialize_keep_japanese_comment() {
+        let original = "# 日本語コメント\nPreamp: -2.0 dB\nGraphicEQ: 25.0 0.0\n";
+        let cfg = parse_config(original);
+        assert_eq!(cfg.preamp, -2.0);
+        let text = serialize_config(&cfg, original);
+        assert!(text.contains("# 日本語コメント"));
+    }
+
+    #[test]
+    fn atomic_write_replaces_existing_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "eqapo-cfg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.txt");
+        fs::write(&path, b"Preamp: 0.0 dB\n").unwrap();
+        let mut cfg = EqConfig::flat_15();
+        cfg.preamp = -3.0;
+        atomic_write_config(&path, &cfg, &dir).unwrap();
+        cfg.preamp = -6.0;
+        atomic_write_config(&path, &cfg, &dir).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("Preamp: -6.0 dB"), "{text}");
+        restore_config_bytes(&path, b"restored\n").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"restored\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -7,13 +7,18 @@ pub mod registry;
 pub mod sim;
 pub mod wizard;
 
-pub use audio_service::{apply_with_rollback, AudioError, AudioServiceRestarter};
+pub use audio_service::{
+    apply_with_rollback, recover_from_journal, AudioError, AudioServiceRestarter,
+};
 pub use config::{atomic_write_config, parse_config, serialize_config, Band, BandMode, EqConfig};
 pub use registry::{
     ApoMode, ApoRegistryBackend, DeviceFlow, FxPropertiesSnapshot, TroubleshootingFlags,
 };
 pub use sim::{Fault, Fixture, SimEngine};
 pub use wizard::AutoWizard;
+
+/// Maximum array/object nesting accepted by the JSON parser.
+pub const MAX_JSON_DEPTH: usize = 32;
 
 /// Compact JSON value used because Linux builds stay on the standard library.
 pub mod json {
@@ -93,6 +98,7 @@ pub mod json {
         let mut p = Parser {
             bytes: input.as_bytes(),
             i: 0,
+            depth: 0,
         };
         p.skip_ws();
         let value = p.value()?;
@@ -106,6 +112,7 @@ pub mod json {
     struct Parser<'a> {
         bytes: &'a [u8],
         i: usize,
+        depth: usize,
     }
 
     impl<'a> Parser<'a> {
@@ -225,12 +232,22 @@ pub mod json {
             Ok(Json::Num(value))
         }
 
+        fn enter(&mut self) -> Result<(), String> {
+            self.depth += 1;
+            if self.depth > crate::MAX_JSON_DEPTH {
+                return Err("JSON nesting is too deep".into());
+            }
+            Ok(())
+        }
+
         fn array(&mut self) -> Result<Json, String> {
+            self.enter()?;
             self.bump();
             let mut items = Vec::new();
             self.skip_ws();
             if self.peek() == Some(b']') {
                 self.bump();
+                self.depth -= 1;
                 return Ok(Json::Arr(items));
             }
             loop {
@@ -238,18 +255,23 @@ pub mod json {
                 self.skip_ws();
                 match self.bump() {
                     Some(b',') => continue,
-                    Some(b']') => return Ok(Json::Arr(items)),
+                    Some(b']') => {
+                        self.depth -= 1;
+                        return Ok(Json::Arr(items));
+                    }
                     _ => return Err("expected comma or array end".into()),
                 }
             }
         }
 
         fn object(&mut self) -> Result<Json, String> {
+            self.enter()?;
             self.bump();
             let mut map = BTreeMap::new();
             self.skip_ws();
             if self.peek() == Some(b'}') {
                 self.bump();
+                self.depth -= 1;
                 return Ok(Json::Obj(map));
             }
             loop {
@@ -264,7 +286,10 @@ pub mod json {
                 self.skip_ws();
                 match self.bump() {
                     Some(b',') => continue,
-                    Some(b'}') => return Ok(Json::Obj(map)),
+                    Some(b'}') => {
+                        self.depth -= 1;
+                        return Ok(Json::Obj(map));
+                    }
                     _ => return Err("expected comma or object end".into()),
                 }
             }
@@ -349,5 +374,24 @@ pub mod json {
 
     pub fn b(value: bool) -> Json {
         Json::Bool(value)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn parse_rejects_nesting_deeper_than_32() {
+            let mut deep = String::from("{\"x\":");
+            deep.push_str(&"[".repeat(32));
+            deep.push_str(&"]".repeat(32));
+            deep.push('}');
+            assert!(parse(&deep).is_err());
+            let mut ok = String::from("{\"x\":");
+            ok.push_str(&"[".repeat(31));
+            ok.push_str(&"]".repeat(31));
+            ok.push('}');
+            assert!(parse(&ok).is_ok());
+        }
     }
 }

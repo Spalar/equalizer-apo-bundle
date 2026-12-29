@@ -346,6 +346,40 @@ mod tests {
 
         let bad_json = http(addr, "PUT", "/api/eq", Some(b"{"));
         assert!(bad_json.starts_with("HTTP/1.1 400"), "{bad_json}");
+        assert_eq!(snapshot_body(&http(addr, "GET", "/api/sim/state", None)), baseline);
+
+        let wrong_type = http(addr, "PUT", "/api/eq", Some(br#"{"preamp":"loud"}"#));
+        assert!(wrong_type.starts_with("HTTP/1.1 400"), "{wrong_type}");
+        assert_eq!(snapshot_body(&http(addr, "GET", "/api/sim/state", None)), baseline);
+
+        let mut bands = String::from("{\"mode\":\"Variable\",\"bands\":[");
+        for i in 0..65 {
+            if i > 0 {
+                bands.push(',');
+            }
+            bands.push_str("{\"freq\":1000,\"gain\":0,\"q\":1.41}");
+        }
+        bands.push_str("]}");
+        let too_many = http(addr, "PUT", "/api/eq", Some(bands.as_bytes()));
+        assert!(too_many.starts_with("HTTP/1.1 400"), "{too_many}");
+        assert_eq!(snapshot_body(&http(addr, "GET", "/api/sim/state", None)), baseline);
+
+        let long_preset = format!("{{\"preset_name\":\"{}\"}}", "p".repeat(65));
+        let preset = http(addr, "PUT", "/api/eq", Some(long_preset.as_bytes()));
+        assert!(preset.starts_with("HTTP/1.1 400"), "{preset}");
+        assert_eq!(snapshot_body(&http(addr, "GET", "/api/sim/state", None)), baseline);
+
+        let long_id = format!("{{\"device_id\":\"{}\",\"attach\":true}}", "d".repeat(257));
+        let device = http(addr, "POST", "/api/apply", Some(long_id.as_bytes()));
+        assert!(device.starts_with("HTTP/1.1 400"), "{device}");
+        assert_eq!(snapshot_body(&http(addr, "GET", "/api/sim/state", None)), baseline);
+
+        let nested = format!("{{\"preamp\":{}}}", "[".repeat(40) + &"]".repeat(40));
+        let deep = http(addr, "PUT", "/api/eq", Some(nested.as_bytes()));
+        assert!(deep.starts_with("HTTP/1.1 400"), "{deep}");
+        let health_after = http(addr, "GET", "/api/health", None);
+        assert!(health_after.starts_with("HTTP/1.1 200"), "{health_after}");
+        assert_eq!(snapshot_body(&http(addr, "GET", "/api/sim/state", None)), baseline);
 
         let unknown = http(
             addr,
@@ -406,8 +440,13 @@ mod tests {
             }
         }
 
+        let after_prior = snapshot_body(&http(addr, "GET", "/api/sim/state", None));
         let unknown_fixture = http(addr, "PUT", "/api/sim/state", Some(br#"{"fixture":"nope"}"#));
         assert!(unknown_fixture.starts_with("HTTP/1.1 400"), "{unknown_fixture}");
+        assert_eq!(
+            snapshot_body(&http(addr, "GET", "/api/sim/state", None)),
+            after_prior
+        );
         let extra = http(
             addr,
             "PUT",
@@ -415,6 +454,10 @@ mod tests {
             Some(br#"{"fixture":"default","extra":1}"#),
         );
         assert!(extra.starts_with("HTTP/1.1 400"), "{extra}");
+        assert_eq!(
+            snapshot_body(&http(addr, "GET", "/api/sim/state", None)),
+            after_prior
+        );
     }
 
     fn snapshot_body(response: &str) -> String {

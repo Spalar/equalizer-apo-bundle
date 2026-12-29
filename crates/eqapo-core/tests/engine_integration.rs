@@ -196,6 +196,56 @@ fn installer_faults_and_remaining_faults_are_injectable() {
 }
 
 #[test]
+fn mode_switch_restores_unused_original_slots() {
+    let engine = SimEngine::new();
+    engine
+        .apply(
+            "AI-04",
+            ApoMode::LfxGfx,
+            TroubleshootingFlags::default(),
+            true,
+        )
+        .unwrap();
+    engine
+        .apply(
+            "AI-04",
+            ApoMode::SfxEfx,
+            TroubleshootingFlags::default(),
+            true,
+        )
+        .unwrap();
+    let values = engine.snapshot();
+    let ai04 = values.get("registry").unwrap().get("AI-04").unwrap();
+    let slots = ai04.get("values").unwrap();
+    assert_eq!(
+        slots
+            .get("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},1")
+            .unwrap()
+            .as_str(),
+        Some("{11111111-1111-1111-1111-111111111111}")
+    );
+    assert_eq!(
+        slots
+            .get("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},2")
+            .unwrap()
+            .as_str(),
+        Some("{22222222-2222-2222-2222-222222222222}")
+    );
+    engine.wizard_action("start", Some("AI-01")).unwrap();
+    engine.wizard_action("report_not_heard", None).unwrap();
+    let values = engine.snapshot();
+    let ai01 = values.get("registry").unwrap().get("AI-01").unwrap();
+    let slots = ai01.get("values").unwrap();
+    assert_eq!(
+        slots
+            .get("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},1")
+            .unwrap()
+            .as_str(),
+        Some("{11111111-1111-1111-1111-111111111111}")
+    );
+}
+
+#[test]
 fn serialized_config_writes_preserve_unrelated_lines() {
     let engine = prior_engine();
     let mut cfg = parse_config(&String::from_utf8(engine.config_bytes()).unwrap());

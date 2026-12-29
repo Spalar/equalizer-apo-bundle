@@ -60,10 +60,10 @@ fn rotate_if_needed(path: &Path) -> std::io::Result<()> {
         let from = rotated(path, i);
         let to = rotated(path, i + 1);
         if from.exists() {
-            let _ = fs::rename(&from, &to);
+            let _ = replace_log(&from, &to);
         }
     }
-    let _ = fs::rename(path, rotated(path, 1));
+    let _ = replace_log(path, &rotated(path, 1));
     let oldest = rotated(path, KEEP);
     if oldest.exists() {
         let _ = fs::remove_file(oldest);
@@ -73,4 +73,11 @@ fn rotate_if_needed(path: &Path) -> std::io::Result<()> {
 
 fn rotated(path: &Path, n: usize) -> PathBuf {
     PathBuf::from(format!("{}.{}", path.display(), n))
+}
+
+fn replace_log(from: &Path, to: &Path) -> std::io::Result<()> {
+    if to.exists() {
+        fs::remove_file(to)?;
+    }
+    fs::rename(from, to)
 }
