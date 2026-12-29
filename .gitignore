@@ -1,0 +1,40 @@
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Editors
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+*.swo
+*~
+
+# Secrets
+.env
+.env.local
+.env.*.local
+
+# Rust
+target/
+
+# Node
+node_modules/
+ui/dist/
+
+# Build and Windows artifacts
+dist/
+build/
+out/
+*.exe
+*.dll
+*.msi
+*.msix
+*.pdb
+*.ilk
+*.log
+
+# Flowstate run files (keep the environment recipe)
+.flowstate/*
+!.flowstate/environment.yaml
