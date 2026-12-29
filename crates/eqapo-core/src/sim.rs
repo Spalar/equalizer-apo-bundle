@@ -1242,6 +1242,9 @@ pub fn eq_from_json(value: &Json) -> Result<EqConfig, String> {
         if name.chars().count() > 64 {
             return Err("preset_name is too long".into());
         }
+        if name.chars().any(char::is_control) {
+            return Err("preset_name contains a control character".into());
+        }
         cfg.preset_name = name.to_string();
     }
     if let Some(v) = obj.get("bands") {

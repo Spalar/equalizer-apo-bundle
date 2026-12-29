@@ -162,12 +162,25 @@ fn post_apply(engine: &SimEngine, body: &[u8]) -> (u16, String) {
         Some(_) => return (400, error_json("device id is too long")),
         None => return (400, error_json("device_id is required")),
     };
-    let attach = obj.get("attach").and_then(|v| v.as_bool()).unwrap_or(true);
-    let mode = obj
-        .get("mode")
-        .and_then(|v| v.as_str())
-        .and_then(ApoMode::parse)
-        .unwrap_or(ApoMode::LfxGfx);
+    let attach = match obj.get("attach") {
+        Some(v) => match v.as_bool() {
+            Some(b) => b,
+            None => return (400, error_json("attach must be a boolean")),
+        },
+        None => true,
+    };
+    let mode = match obj.get("mode") {
+        Some(v) => {
+            let Some(name) = v.as_str() else {
+                return (400, error_json("unknown APO mode"));
+            };
+            match ApoMode::parse(name) {
+                Some(mode) => mode,
+                None => return (400, error_json("unknown APO mode")),
+            }
+        }
+        None => ApoMode::LfxGfx,
+    };
     let flags = match flags_from_json(obj.get("flags")) {
         Ok(f) => f,
         Err(e) => return (400, error_json(&e)),
@@ -367,6 +380,38 @@ mod tests {
         let long_preset = format!("{{\"preset_name\":\"{}\"}}", "p".repeat(65));
         let preset = http(addr, "PUT", "/api/eq", Some(long_preset.as_bytes()));
         assert!(preset.starts_with("HTTP/1.1 400"), "{preset}");
+        assert_eq!(snapshot_body(&http(addr, "GET", "/api/sim/state", None)), baseline);
+
+        for body in [
+            br#"{"preset_name":"n\nInclude:evil.txt"}"#.as_slice(),
+            br#"{"preset_name":"n\u000aInclude:evil.txt"}"#.as_slice(),
+            br#"{"preset_name":"n\rInclude:evil.txt"}"#.as_slice(),
+            br#"{"preset_name":"n\tBass"}"#.as_slice(),
+        ] {
+            let rejected = http(addr, "PUT", "/api/eq", Some(body));
+            assert!(rejected.starts_with("HTTP/1.1 400"), "{rejected}");
+            assert_eq!(
+                snapshot_body(&http(addr, "GET", "/api/sim/state", None)),
+                baseline
+            );
+        }
+
+        let unknown_mode = http(
+            addr,
+            "POST",
+            "/api/apply",
+            Some(br#"{"device_id":"AI-01","mode":"nope"}"#),
+        );
+        assert!(unknown_mode.starts_with("HTTP/1.1 400"), "{unknown_mode}");
+        assert_eq!(snapshot_body(&http(addr, "GET", "/api/sim/state", None)), baseline);
+
+        let bad_attach = http(
+            addr,
+            "POST",
+            "/api/apply",
+            Some(br#"{"device_id":"AI-01","attach":"yes"}"#),
+        );
+        assert!(bad_attach.starts_with("HTTP/1.1 400"), "{bad_attach}");
         assert_eq!(snapshot_body(&http(addr, "GET", "/api/sim/state", None)), baseline);
 
         let long_id = format!("{{\"device_id\":\"{}\",\"attach\":true}}", "d".repeat(257));
