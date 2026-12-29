@@ -1,0 +1,13 @@
+[package]
+name = "eqapo-sim-server"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Std TcpListener simulator for the Equalizer APO engine HTTP API"
+
+[[bin]]
+name = "eqapo-sim-server"
+path = "src/main.rs"
+
+[dependencies]
+eqapo-core = { path = "../eqapo-core" }
