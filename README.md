@@ -2,7 +2,7 @@
 
 A modern Windows wrapper for Equalizer APO. One installer bundles the unmodified Equalizer APO engine (`/S`) with a 2-tab tray app that can restart Windows Audio without a reboot and guide setup with a live-audio Auto Wizard.
 
-The app keeps a 2-tab layout (Equalizer, Devices & Setup), a system tray, and QoL features such as automatic driver restart, a single install bundle, and settings.
+The tray app has two tabs, Equalizer and Devices & Setup.
 
 ## License
 
