@@ -1,5 +1,9 @@
 services:
   rust:
     base: rust:1
+    install: cargo build --offline --locked --bin eqapo-sim-server
+    start: ./target/debug/eqapo-sim-server
+    ports:
+      - 4174
   app:
     base: node:22
