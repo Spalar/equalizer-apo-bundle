@@ -322,6 +322,14 @@ fn strip_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     None
 }
 
+/// Preset text that cannot split the `# EqApoModern` marker line.
+fn marker_preset(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .replace(' ', "_")
+}
+
 /// Serialize managed directives and keep unrelated original lines.
 pub fn serialize_config(cfg: &EqConfig, original: &str) -> String {
     let mut cfg = cfg.clone();
@@ -343,7 +351,7 @@ pub fn serialize_config(cfg: &EqConfig, original: &str) -> String {
         "{MARKER} enabled={} mode={} preset={}\n",
         cfg.enabled,
         cfg.mode.as_str(),
-        cfg.preset_name.replace(' ', "_")
+        marker_preset(&cfg.preset_name)
     ));
     let preamp = if cfg.enabled { cfg.preamp } else { 0.0 };
     out.push_str(&format!("Preamp: {:.1} dB\n", preamp));
@@ -474,5 +482,25 @@ mod tests {
         restore_config_bytes(&path, b"restored\n").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"restored\n");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serialize_keeps_marker_on_one_line() {
+        let mut cfg = EqConfig::flat_15();
+        cfg.preset_name = "Bass\nInclude:evil.txt\t".into();
+        let text = serialize_config(&cfg, "");
+        let marker = text.lines().next().unwrap();
+        assert!(marker.starts_with("# EqApoModern"), "{text}");
+        assert!(!marker.chars().any(char::is_control), "{marker}");
+        assert!(
+            !text.lines().any(|line| line.starts_with("Include:")),
+            "{text}"
+        );
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("# EqApoModern"))
+                .count(),
+            1
+        );
     }
 }
