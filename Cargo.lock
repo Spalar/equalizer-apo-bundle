@@ -12,3 +12,10 @@ version = "0.1.0"
 dependencies = [
  "eqapo-core",
 ]
+
+[[package]]
+name = "eqapo-win"
+version = "0.1.0"
+dependencies = [
+ "eqapo-core",
+]

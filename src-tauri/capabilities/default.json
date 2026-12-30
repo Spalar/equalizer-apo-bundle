@@ -1,0 +1,7 @@
+{
+  "identifier": "default",
+  "description": "Local equalizer window only",
+  "local": true,
+  "windows": ["main"],
+  "permissions": ["allow-ui-ipc"]
+}
