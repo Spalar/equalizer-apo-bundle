@@ -122,10 +122,20 @@ fn route(engine: &SimEngine, req: &Request) -> (u16, String) {
         ("GET", "/api/installer/status") | ("GET", "/api/installer") => {
             (200, engine.installer_status().stringify())
         }
-        ("POST", "/api/installer/start") => match engine.installer_start() {
-            Ok(v) => (200, v.stringify()),
-            Err(e) => (400, error_json(&e.message())),
-        },
+        ("POST", "/api/installer/start") => {
+            let body = &req.body;
+            if body.len() > MAX_BODY || !std::str::from_utf8(body).is_ok_and(|s| s.trim().is_empty()) {
+                match parse_object(body) {
+                    Ok(obj) if obj.as_obj().unwrap().is_empty() => {}
+                    Ok(_) => return (400, error_json("installer start takes no arguments")),
+                    Err(e) => return (400, error_json(&e)),
+                }
+            }
+            match engine.installer_start() {
+                Ok(v) => (200, v.stringify()),
+                Err(e) => (400, error_json(&e.message())),
+            }
+        }
         ("POST", "/api/installer/reset") => (200, engine.installer_reset().stringify()),
         ("POST", "/api/installer/launch") => match engine.installer_launch() {
             Ok(v) => (200, v.stringify()),
@@ -328,8 +338,7 @@ mod tests {
     use super::*;
     use std::net::TcpStream;
 
-    #[test]
-    fn http_smoke() {
+    fn test_server() -> (Arc<SimEngine>, std::net::SocketAddr) {
         let engine = Arc::new(SimEngine::new());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -337,6 +346,32 @@ mod tests {
         thread::spawn(move || serve(listener, engine_thread));
         thread::sleep(Duration::from_millis(50));
 
+        (engine, addr)
+    }
+
+    #[test]
+    fn installer_start_accepts_only_empty_arguments() {
+        let (engine, addr) = test_server();
+        let start = |body| http(addr, "POST", "/api/installer/start", body);
+        let before = engine.snapshot().stringify();
+        let installer = engine.installer_status().stringify();
+        for body in ["{", "[]", "null", "42", r#""arg""#, r#"{"args":[]}"#] {
+            assert!(start(Some(body.as_bytes())).starts_with("HTTP/1.1 400"), "{body}");
+            assert_eq!(engine.snapshot().stringify(), before);
+            assert_eq!(engine.installer_status().stringify(), installer);
+        }
+        assert!(start(Some(&[0xff])).starts_with("HTTP/1.1 400"));
+        assert_eq!(engine.snapshot().stringify(), before);
+        for body in [None, Some(&b"  \n"[..]), Some(b"{}")] {
+            assert!(start(body).starts_with("HTTP/1.1 200"));
+            assert_ne!(engine.installer_status().stringify(), installer);
+            engine.installer_reset();
+        }
+    }
+
+    #[test]
+    fn http_smoke() {
+        let (_, addr) = test_server();
         let health = http(addr, "GET", "/api/health", None);
         assert!(health.starts_with("HTTP/1.1 200"), "{health}");
         assert!(health.contains("\"ok\":true"), "{health}");
@@ -503,6 +538,36 @@ mod tests {
             snapshot_body(&http(addr, "GET", "/api/sim/state", None)),
             after_prior
         );
+    }
+
+    #[test]
+    fn put_eq_protects_bypassed_curve() {
+        use eqapo_core::config::parse_config;
+
+        let (engine, addr) = test_server();
+        let put = |body: &str| http(addr, "PUT", "/api/eq", Some(body.as_bytes()));
+        let bands = vec![r#"{"freq":200,"gain":5}"#; 15].join(",");
+        for field in ["enabled=true", "mode=Variable"] {
+            let raw = format!(
+                r#"{{"enabled":false,"preset_name":"room{}{}","bands":[{bands}]}}"#,
+                '\u{00a0}', field
+            );
+            assert!(put(&raw).starts_with("HTTP/1.1 200"));
+            let cfg = parse_config(std::str::from_utf8(&engine.config_bytes()).unwrap());
+            assert!(!cfg.enabled);
+            assert_eq!(cfg.mode.as_str(), "Band15");
+            assert_eq!(cfg.preset_name, format!("room {field}"));
+            assert_eq!(cfg.bands[0].gain, 5.0);
+        }
+        let before = engine.config_bytes();
+        for (mode, counts) in [("Band15", [0, 1, 14, 16, 31]), ("Band31", [0, 1, 30, 32, 64])] {
+            for count in counts {
+                let bands = vec![r#"{"freq":200,"gain":3}"#; count].join(",");
+                let raw = format!(r#"{{"mode":"{mode}","bands":[{bands}]}}"#);
+                assert!(put(&raw).starts_with("HTTP/1.1 400"), "{mode} {count}");
+                assert_eq!(engine.config_bytes(), before);
+            }
+        }
     }
 
     fn snapshot_body(response: &str) -> String {

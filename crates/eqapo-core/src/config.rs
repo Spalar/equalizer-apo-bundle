@@ -14,6 +14,7 @@ pub const MIN_HZ: f32 = 20.0;
 pub const MAX_HZ: f32 = 20_000.0;
 
 const MARKER: &str = "# EqApoModern";
+const SAVED_PREFIX: &str = "# EqApoSaved ";
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// ISO 15-band graphic EQ centres.
@@ -184,6 +185,7 @@ pub fn parse_config(text: &str) -> EqConfig {
         return EqConfig::flat_15();
     }
     let mut cfg = EqConfig::flat_15();
+    let mut saved_preamp = None;
     let mut saw_managed = false;
     let mut graphic: Vec<(f32, f32)> = Vec::new();
     let mut filters: Vec<Band> = Vec::new();
@@ -192,6 +194,12 @@ pub fn parse_config(text: &str) -> EqConfig {
         if let Some(rest) = line.strip_prefix(MARKER) {
             saw_managed = true;
             parse_marker(rest, &mut cfg);
+            continue;
+        }
+        if let Some(saved) = line.strip_prefix(SAVED_PREFIX) {
+            if let Some(rest) = saved.strip_prefix("Preamp:") {
+                saved_preamp = parse_db(rest);
+            }
             continue;
         }
         if let Some(rest) = strip_prefix_ci(line, "Preamp:") {
@@ -214,6 +222,14 @@ pub fn parse_config(text: &str) -> EqConfig {
     if !saw_managed && !looks_like_config(text) {
         return EqConfig::flat_15();
     }
+    if !cfg.enabled {
+        cfg.preamp = saved_preamp.unwrap_or(cfg.preamp);
+        if let Some(bands) = saved_bands(text, cfg.mode) {
+            cfg.bands = bands;
+            cfg.clamp();
+            return cfg;
+        }
+    }
     if !filters.is_empty() {
         cfg.mode = BandMode::Variable;
         cfg.bands = filters;
@@ -229,9 +245,46 @@ pub fn parse_config(text: &str) -> EqConfig {
             .into_iter()
             .map(|(f, g)| Band::clamped(f, g, 1.41))
             .collect();
+    } else {
+        cfg.bands.clear();
     }
     cfg.clamp();
     cfg
+}
+
+/// Restore only complete curves in the format written by serialize_config.
+fn saved_bands(text: &str, mode: BandMode) -> Option<Vec<Band>> {
+    let mut bands = Vec::new();
+    for line in text.lines().filter_map(|l| l.trim().strip_prefix(SAVED_PREFIX)) {
+        if let Some(rest) = line.strip_prefix("GraphicEQ:") {
+            let count = match mode {
+                BandMode::Band15 => BAND15_HZ.len(),
+                BandMode::Band31 => BAND31_HZ.len(),
+                BandMode::Variable => return None,
+            };
+            if !bands.is_empty() || rest.split(';').count() != count {
+                return None;
+            }
+            bands = parse_graphic(rest)
+                .into_iter()
+                .map(|(f, g)| Band::clamped(f, g, 1.41))
+                .collect();
+            if bands.len() != count {
+                return None;
+            }
+        } else if line.starts_with("Filter:") {
+            if mode != BandMode::Variable || bands.len() == 64 {
+                return None;
+            }
+            let mut tokens = line.split_whitespace();
+            let mut number = |key| {
+                tokens.find(|token| *token == key)?;
+                tokens.next()?.parse::<f32>().ok().filter(|v| v.is_finite())
+            };
+            bands.push(Band::clamped(number("Fc")?, number("Gain")?, number("Q")?));
+        }
+    }
+    (!bands.is_empty()).then_some(bands)
 }
 
 fn looks_like_config(text: &str) -> bool {
@@ -326,8 +379,8 @@ fn strip_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
 fn marker_preset(name: &str) -> String {
     name.chars()
         .filter(|c| !c.is_control())
-        .collect::<String>()
-        .replace(' ', "_")
+        .map(|c| if c.is_whitespace() { '_' } else { c })
+        .collect()
 }
 
 /// Serialize managed directives and keep unrelated original lines.
@@ -338,6 +391,8 @@ pub fn serialize_config(cfg: &EqConfig, original: &str) -> String {
     for raw in original.lines() {
         let line = raw.trim();
         if line.starts_with(MARKER)
+            || line.starts_with(SAVED_PREFIX)
+            || strip_prefix_ci(line, "Filter:").is_some()
             || strip_prefix_ci(line, "Preamp:").is_some()
             || strip_prefix_ci(line, "GraphicEQ:").is_some()
             || parse_filter(line).is_some()
@@ -353,28 +408,32 @@ pub fn serialize_config(cfg: &EqConfig, original: &str) -> String {
         cfg.mode.as_str(),
         marker_preset(&cfg.preset_name)
     ));
-    let preamp = if cfg.enabled { cfg.preamp } else { 0.0 };
-    out.push_str(&format!("Preamp: {:.1} dB\n", preamp));
-    if cfg.enabled {
-        match cfg.mode {
-            BandMode::Variable => {
-                for band in &cfg.bands {
-                    out.push_str(&format!(
-                        "Filter: ON PK Fc {:.1} Hz Gain {:.1} dB Q {:.2}\n",
-                        band.freq, band.gain, band.q
-                    ));
-                }
+    let prefix = if cfg.enabled {
+        ""
+    } else {
+        out.push_str("Preamp: 0.0 dB\n");
+        SAVED_PREFIX
+    };
+    out.push_str(&format!("{prefix}Preamp: {:.1} dB\n", cfg.preamp));
+    match cfg.mode {
+        BandMode::Variable => {
+            for band in &cfg.bands {
+                out.push_str(&format!(
+                    "{prefix}Filter: ON PK Fc {:.1} Hz Gain {:.1} dB Q {:.2}\n",
+                    band.freq, band.gain, band.q
+                ));
             }
-            BandMode::Band15 | BandMode::Band31 => {
-                let parts: Vec<String> = cfg
-                    .bands
-                    .iter()
-                    .map(|b| format!("{:.1} {:.1}", b.freq, b.gain))
-                    .collect();
-                out.push_str("GraphicEQ: ");
-                out.push_str(&parts.join("; "));
-                out.push('\n');
-            }
+        }
+        BandMode::Band15 | BandMode::Band31 => {
+            let parts: Vec<String> = cfg
+                .bands
+                .iter()
+                .map(|b| format!("{:.1} {:.1}", b.freq, b.gain))
+                .collect();
+            out.push_str(prefix);
+            out.push_str("GraphicEQ: ");
+            out.push_str(&parts.join("; "));
+            out.push('\n');
         }
     }
     for line in kept {
@@ -487,6 +546,7 @@ mod tests {
     #[test]
     fn serialize_keeps_marker_on_one_line() {
         let mut cfg = EqConfig::flat_15();
+        cfg.enabled = false;
         cfg.preset_name = "Bass\nInclude:evil.txt\t".into();
         let text = serialize_config(&cfg, "");
         let marker = text.lines().next().unwrap();
@@ -502,5 +562,119 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn bypass_preserves_active_precision_and_unrelated_lines() {
+        let original = "Include: custom.txt\n# 日本語コメント\n";
+        for mode in [BandMode::Band15, BandMode::Band31, BandMode::Variable] {
+            let mut cfg = EqConfig {
+                mode,
+                preamp: -4.5,
+                preset_name: "Room_A".into(),
+                bands: vec![],
+                enabled: true,
+            };
+            cfg.clamp();
+            if mode == BandMode::Variable {
+                cfg.bands.push(Band::clamped(3456.7, -2.34, 3.456));
+            }
+            cfg.bands[0].gain = 2.36;
+            cfg.bands[0].q = 2.347;
+            cfg.bands[1].gain = -45.0;
+            let active = serialize_config(&cfg, original);
+            let mut expected = parse_config(&active);
+            assert!(expected.enabled);
+            assert_eq!(expected.mode, mode);
+            assert_eq!(expected.preamp, -4.5);
+            assert_eq!(expected.preset_name, "Room A");
+            assert_eq!(expected.bands[0].gain, 2.4);
+            assert_eq!(expected.bands[1].gain, MIN_DB);
+            assert_eq!(expected.bands[0].q, if mode == BandMode::Variable { 2.35 } else { 1.41 });
+            expected.enabled = false;
+            cfg.enabled = false;
+            let text = serialize_config(&cfg, &format!("{active}Filter: OFF\n"));
+            let directives: Vec<_> = text.lines().filter(|l| !l.starts_with('#')).collect();
+            assert_eq!(directives, ["Preamp: 0.0 dB", "Include: custom.txt"]);
+            assert!(text.ends_with(original));
+            assert_eq!(text.matches("# EqApoModern").count(), 1);
+            assert_eq!(parse_config(&text), expected);
+            for line in active.lines().skip(1).take_while(|l| !l.starts_with("Include:")) {
+                assert!(text.lines().any(|l| l.strip_prefix("# EqApoSaved ") == Some(line)));
+            }
+            assert_eq!(serialize_config(&expected, &text), text);
+            expected.enabled = true;
+            assert_eq!(serialize_config(&expected, &text), active);
+        }
+    }
+
+    #[test]
+    fn legacy_bypass_defaults_to_declared_mode() {
+        for (mode, count) in [(BandMode::Band15, 15), (BandMode::Band31, 31), (BandMode::Variable, 1)] {
+            let cfg = parse_config(&format!(
+                "# EqApoModern enabled=false mode={} preset=flat\nPreamp: 0.0 dB\n", mode.as_str()
+            ));
+            assert!(!cfg.enabled);
+            assert_eq!(cfg.mode, mode);
+            assert_eq!(cfg.bands.len(), count);
+            assert!(cfg.bands.iter().all(|band| band.gain == 0.0));
+        }
+    }
+
+    #[test]
+    fn bypass_saved_preamp_only_overrides_disabled_files() {
+        let lines = "# EqApoSaved Preamp: -42 dB\nPreamp: 0.0 dB";
+        assert_eq!(parse_config(lines).preamp, 0.0);
+        let disabled = "# EqApoModern enabled=false\n";
+        assert_eq!(parse_config(&format!("{disabled}{lines}")).preamp, MIN_DB);
+        assert_eq!(parse_config(&format!("{disabled}Preamp: 0.0 dB")), EqConfig {
+            enabled: false, ..EqConfig::flat_15()
+        });
+    }
+
+    #[test]
+    fn bypass_rejects_incomplete_or_oversized_saved_curves() {
+        for (mode, count) in [("Band31", 30), ("Band31", 15), ("Band15", 16), ("Band15", 14)] {
+            let base = format!("# EqApoModern enabled=false mode={mode}\n");
+            let pairs = vec!["100 3"; count].join("; ");
+            assert_eq!(parse_config(&format!("{base}# EqApoSaved GraphicEQ: {pairs}")), parse_config(&base));
+        }
+        let base = "# EqApoModern enabled=false mode=Variable\n";
+        let filter = "# EqApoSaved Filter: ON PK Fc 100 Hz Gain 3 dB Q 2.00\n";
+        assert_eq!(parse_config(&format!("{base}{}", filter.repeat(64))).bands.len(), 64);
+        for bad in [filter.repeat(64), filter.replace("100", "NaN"), filter.replace("3", "NaN"),
+                    filter.replace("100", "inf"), filter.replace("3", "-inf"), filter.replace("3", "bad")] {
+            let text = format!("{base}{filter}{bad}");
+            let mut cfg = parse_config(&text);
+            assert_eq!(cfg, parse_config(base));
+            cfg.enabled = true;
+            let active = serialize_config(&cfg, &text);
+            assert!(!active.contains("NaN") && !active.contains("inf"));
+        }
+    }
+
+    #[test]
+    fn bypass_preset_cannot_inject_marker_fields() {
+        for mode in [BandMode::Band15, BandMode::Band31] {
+            for field in ["enabled=true", "mode=Variable"] {
+                let mut cfg = EqConfig {
+                    enabled: false,
+                    mode,
+                    bands: vec![],
+                    preset_name: format!("room\u{00a0}{field}"),
+                    ..EqConfig::flat_15()
+                };
+                cfg.clamp();
+                cfg.bands[0].gain = 5.0;
+                let text = serialize_config(&cfg, "Include: custom.txt\n");
+                let active: Vec<_> = text.lines().filter(|l| !l.starts_with('#')).collect();
+                assert_eq!(active, ["Preamp: 0.0 dB", "Include: custom.txt"]);
+                assert_eq!(text.matches("# EqApoModern").count(), 1);
+                assert!(text.lines().next().unwrap().ends_with(&format!("preset=room_{field}")));
+                cfg.preset_name = format!("room {field}");
+                assert_eq!(parse_config(&text), cfg);
+            }
+        }
+        assert_eq!(marker_preset("a\u{2003}b\u{2028}c\t\n"), "a_b_c");
     }
 }

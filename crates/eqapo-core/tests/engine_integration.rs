@@ -1,6 +1,6 @@
 //! Engine rollback, faults, and exact prior-state comparisons.
 
-use eqapo_core::config::{parse_config, EqConfig};
+use eqapo_core::config::{parse_config, Band, BandMode, EqConfig};
 use eqapo_core::registry::{ApoMode, TroubleshootingFlags};
 use eqapo_core::sim::{Fault, Fixture, SimEngine};
 
@@ -719,4 +719,72 @@ fn wizard_cancel_and_exhaustion_remove_stale_pre_attach_config() {
         )
         .unwrap();
     assert_eq!(engine.config_bytes(), original_bytes);
+}
+
+#[test]
+fn tray_bypass_restores_reloaded_curve_on_repeated_toggles() {
+    for mode in [BandMode::Band15, BandMode::Band31, BandMode::Variable] {
+        let engine = prior_engine();
+        let mut cfg = EqConfig {
+            mode,
+            preamp: -4.5,
+            bands: vec![],
+            ..EqConfig::flat_15()
+        };
+        cfg.clamp();
+        cfg.bands[0].gain = 3.5;
+        if mode == BandMode::Variable {
+            cfg.bands.push(Band::clamped(2500.0, -2.5, 2.25));
+        }
+        engine.put_eq(cfg.clone()).unwrap();
+        let active = engine.config_bytes();
+        for _ in 0..2 {
+            engine.put_tray(Some(true), None).unwrap();
+            let text = String::from_utf8(engine.config_bytes()).unwrap();
+            assert!(text.contains("Include: custom.txt"));
+            assert!(text.lines().any(|l| l == "Preamp: 0.0 dB"));
+            assert!(!text.lines().any(|l| l.starts_with("GraphicEQ:") || l.starts_with("Filter:")));
+            assert_eq!(text.matches("# EqApoSaved ").count(), if mode == BandMode::Variable { 3 } else { 2 });
+            let reloaded = parse_config(&text);
+            cfg.enabled = false;
+            assert_eq!(reloaded, cfg);
+            engine.put_eq(reloaded).unwrap();
+            engine.put_tray(Some(false), None).unwrap();
+            assert_eq!(engine.config_bytes(), active);
+            cfg.enabled = true;
+            assert_eq!(parse_config(std::str::from_utf8(&active).unwrap()), cfg);
+        }
+    }
+}
+
+#[test]
+fn eq_json_checks_supplied_band_counts_before_write() {
+    use eqapo_core::{json, sim::eq_from_json};
+
+    let engine = prior_engine();
+    let mut cfg = EqConfig::flat_15();
+    cfg.enabled = false;
+    cfg.bands[0].gain = 5.0;
+    engine.put_eq(cfg).unwrap();
+    let before = engine.config_bytes();
+    for (mode, counts) in [("Band15", [0, 1, 14, 16, 31]), ("Band31", [0, 1, 30, 32, 64])] {
+        for count in counts {
+            let bands = vec![r#"{"freq":200,"gain":3}"#; count].join(",");
+            let raw = format!(r#"{{"mode":"{mode}","bands":[{bands}]}}"#);
+            let result = eq_from_json(&json::parse(&raw).unwrap());
+            assert!(result.is_err(), "{mode} {count}");
+            assert_eq!(engine.config_bytes(), before);
+        }
+    }
+    for (raw, count) in [(r#"{"preamp":-2.0}"#, 15), (r#"{"mode":"Band31"}"#, 31)] {
+        let cfg = eq_from_json(&json::parse(raw).unwrap()).unwrap();
+        assert_eq!(cfg.bands.len(), count);
+        assert!(cfg.bands.iter().all(|b| b.gain == 0.0));
+    }
+    for count in 1..=65 {
+        let bands = vec![r#"{"freq":200,"gain":3}"#; count].join(",");
+        let raw = format!(r#"{{"mode":"Variable","bands":[{bands}]}}"#);
+        let result = eq_from_json(&json::parse(&raw).unwrap());
+        assert_eq!(result.map(|cfg| cfg.bands.len()).ok(), (count <= 64).then_some(count));
+    }
 }

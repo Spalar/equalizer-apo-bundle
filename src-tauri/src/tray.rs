@@ -4,15 +4,8 @@ use tauri::{ menu::{ Menu, MenuItem }, tray::TrayIconBuilder };
 pub fn status(bypass: Option<bool>, launch: Option<bool>) -> Result<Json, String> {
     let mut eq = native::eq()?;
     if let Some(bypass) = bypass.filter(|b| eq.get("enabled").and_then(Json::as_bool) == Some(*b)) {
-        if bypass {
-            let v = eq.as_obj_mut().ok_or("Invalid EQ")?;
-            v.remove("curve");
-            v.remove("write_ms");
-            v.insert("enabled".into(), json::b(false));
-            native::invoke("write", &eq.stringify())?;
-        } else {
-            native::invoke("restore", "{}")?;
-        }
+        let payload = eqapo_win::tray_write_payload(eq, bypass)?;
+        native::invoke("write", &payload)?;
         eq = native::eq()?;
         log("config_write", json::s("tray"));
     }

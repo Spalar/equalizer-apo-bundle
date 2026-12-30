@@ -261,9 +261,12 @@ fn audition_restores_original_gains_even_on_removal() {
     std::fs::write(&config, original).unwrap();
     for enabled in [false, true] {
         let result = audition(&config, &dir, enabled, || {
-            let cfg = eqapo_core::parse_config(&std::fs::read_to_string(&config).unwrap());
+            let text = std::fs::read_to_string(&config).unwrap();
+            let cfg = eqapo_core::parse_config(&text);
             assert_eq!(cfg.enabled, enabled);
-            assert_eq!(cfg.preamp, if enabled { -12.0 } else { 0.0 });
+            assert_eq!(cfg.preamp, -12.0);
+            let active = if enabled { "Preamp: -12.0 dB" } else { "Preamp: 0.0 dB" };
+            assert!(text.lines().filter(|l| l.starts_with("Preamp:")).eq([active]));
             if enabled { Err("endpoint_removed".into()) } else { Ok(()) }
         });
         assert_eq!(result.is_err(), enabled);
@@ -390,6 +393,106 @@ mod recovery {
         let path = std::env::temp_dir().join(format!("eqapo-{name}-{}", std::process::id()));
         fs::create_dir(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn invalid_fixed_curves_never_reach_native_write() {
+        use eqapo_core::config::atomic_write_config;
+
+        let dir = directory("invalid-bands");
+        let path = dir.join("config.txt");
+        let mut cfg = EqConfig::flat_15();
+        cfg.enabled = false;
+        cfg.bands[0].gain = 5.0;
+        atomic_write_config(&path, &cfg, &dir).unwrap();
+        let before = fs::read(&path).unwrap();
+        for (mode, counts) in [("Band15", [0, 1, 14, 16, 31]), ("Band31", [0, 1, 30, 32, 64])] {
+            for count in counts {
+                let bands = vec![r#"{"freq":200,"gain":3}"#; count].join(",");
+                let raw = format!(r#"{{"mode":"{mode}","bands":[{bands}]}}"#);
+                let result = dispatch("PUT", "/api/eq", &raw, |_| panic!("unexpected write"));
+                assert_eq!(result.0, 400, "{mode} {count}");
+                assert_eq!(fs::read(&path).unwrap(), before);
+                assert!(audio_command("write", &raw).is_err(), "{mode} {count}");
+                assert_eq!(fs::read(&path).unwrap(), before);
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_bypass_can_be_disabled_from_tray() {
+        use eqapo_core::config::{parse_config, BandMode};
+        use eqapo_core::sim::eq_to_json;
+
+        let mut cfg = parse_config("# EqApoModern enabled=false mode=Band31 preset=flat\nPreamp: 0.0 dB\n");
+        let payload = tray_write_payload(eq_to_json(&cfg, 1), false).unwrap();
+        let AudioCommand::Write(next) = audio_command("write", &payload).unwrap() else {
+            panic!("expected EQ write");
+        };
+        assert!(next.enabled);
+        assert_eq!(next.mode, BandMode::Band31);
+        assert_eq!(next.bands.len(), 31);
+
+        cfg.bands.truncate(15);
+        let invalid = tray_write_payload(eq_to_json(&cfg, 1), false).unwrap();
+        assert!(audio_command("write", &invalid).is_err());
+    }
+
+    #[test]
+    fn tray_writes_latest_bypassed_edit_after_reload() {
+        use eqapo_core::config::{atomic_write_config, parse_config, Band, BandMode};
+        use eqapo_core::sim::eq_to_json;
+
+        assert_eq!(tray_write_payload(Json::Null, true).unwrap_err(), "Invalid EQ");
+        for mode in [BandMode::Band15, BandMode::Band31, BandMode::Variable] {
+            let dir = directory(mode.as_str());
+            let path = dir.join("config.txt");
+            fs::write(&path, "Include: custom.txt\n").unwrap();
+            let mut cfg = EqConfig { mode, bands: vec![], preamp: -2.0, ..EqConfig::flat_15() };
+            cfg.clamp();
+            cfg.bands[0].gain = 5.0;
+            if mode == BandMode::Variable {
+                cfg.bands.push(Band::clamped(2500.0, -3.0, 2.25));
+            }
+            atomic_write_config(&path, &cfg, &dir).unwrap();
+            let write = |eq, bypass| {
+                let payload = tray_write_payload(eq, bypass).unwrap();
+                let AudioCommand::Write(next) = audio_command("write", &payload).unwrap() else {
+                    panic!("expected EQ write");
+                };
+                atomic_write_config(&path, &next, &dir).unwrap();
+                fs::read_to_string(&path).unwrap()
+            };
+            let active = fs::read_to_string(&path).unwrap();
+            let disabled = write(eq_to_json(&parse_config(&active), 1), true);
+            cfg.enabled = false;
+            assert_eq!(parse_config(&disabled), cfg);
+            cfg.preamp = -6.5;
+            let edited = write(eq_to_json(&cfg, 2), true);
+            for (text, preamp) in [(&disabled, "-2.0"), (&edited, "-6.5")] {
+                let lines: Vec<_> = text.lines().filter(|l| !l.starts_with('#')).collect();
+                assert_eq!(lines, ["Preamp: 0.0 dB", "Include: custom.txt"]);
+                assert!(text.contains(&format!("# EqApoSaved Preamp: {preamp} dB\n")));
+                assert_eq!(text.matches("# EqApoModern ").count(), 1);
+                assert_eq!(text.matches("# EqApoSaved ").count(), if mode == BandMode::Variable { 3 } else { 2 });
+            }
+            let reloaded = parse_config(&edited);
+            assert_eq!(reloaded, cfg);
+            let restored = write(eq_to_json(&reloaded, 3), false);
+            assert_eq!(restored, active.replace("Preamp: -2.0 dB", "Preamp: -6.5 dB"));
+            assert!(restored.lines().any(|l| l == "Preamp: -6.5 dB"));
+            let count = |prefix: &str| restored.lines().filter(|l| l.starts_with(prefix)).count();
+        assert_eq!(count("Include: custom.txt"), 1);
+        assert_eq!(count("Preamp:"), 1);
+        assert_eq!(count("GraphicEQ:"), usize::from(mode != BandMode::Variable));
+        assert_eq!(count("Filter:"), if mode == BandMode::Variable { 2 } else { 0 });
+        assert!(!restored.contains("# EqApoSaved "));
+            assert_eq!(restored.matches("# EqApoModern ").count(), 1);
+            cfg.enabled = true;
+            assert_eq!(parse_config(&restored), cfg);
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     struct Device {
