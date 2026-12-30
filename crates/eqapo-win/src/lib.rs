@@ -544,6 +544,7 @@ pub fn wizard_session(bytes: &[u8]) -> Result<eqapo_core::wizard::WizardSession,
         mode_index: index as usize,
         phase: eqapo_core::wizard::WizardPhase::Eq,
         error: None,
+        restore_pending: false,
     })
 }
 

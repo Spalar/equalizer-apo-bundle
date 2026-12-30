@@ -116,6 +116,8 @@ struct SavedWorld {
     eq: EqConfig,
     config_bytes: Vec<u8>,
     services_running: bool,
+    pre_attach: BTreeMap<String, SavedAttach>,
+    pre_attach_files: BTreeMap<String, Vec<u8>>,
 }
 
 struct SimState {
@@ -134,6 +136,7 @@ struct SimState {
     tray: TrayState,
     installer: InstallerState,
     wizard: Option<WizardSession>,
+    wizard_trial: u64,
     pre_wizard: Option<SavedWorld>,
     pre_attach: BTreeMap<String, SavedAttach>,
     journal_owner: String,
@@ -438,6 +441,7 @@ impl SimState {
             tray: fresh_tray(),
             installer: InstallerState::fresh(false),
             wizard: None,
+            wizard_trial: 0,
             pre_wizard: None,
             pre_attach: BTreeMap::new(),
             journal_owner: "Administrators".into(),
@@ -484,7 +488,13 @@ impl SimState {
                 }
             }
         }
-        fs::write(&self.config_path, serialize_config(&self.eq, "")).map_err(|e| e.to_string())?;
+        let extra = if fixture == Fixture::Prior {
+            "Include: custom.txt\n"
+        } else {
+            ""
+        };
+        fs::write(&self.config_path, serialize_config(&self.eq, extra))
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -518,6 +528,8 @@ impl SimState {
         let config_path = self.config_path.clone();
         let state_dir = self.state_dir.clone();
         let eq = self.eq.clone();
+        let saved_pre_attach = self.pre_attach.clone();
+        let saved_pre_attach_files = self.snapshot_pre_attach_files();
         let outcome = self.with_backends(|registry, host| {
             apply_with_rollback(
                 registry,
@@ -538,6 +550,7 @@ impl SimState {
                     self.eq = parse_config(&String::from_utf8_lossy(
                         &fs::read(&self.config_path).unwrap_or_default(),
                     ));
+                    self.tray.bypass = !self.eq.enabled;
                 }
                 self.trace.push(format!(
                     "apply {} {}",
@@ -548,9 +561,12 @@ impl SimState {
                 Ok(self.devices_json())
             }
             Err(err) => {
+                self.pre_attach = saved_pre_attach;
+                let _ = self.restore_pre_attach_files(&saved_pre_attach_files);
                 self.eq = parse_config(&String::from_utf8_lossy(
                     &fs::read(&self.config_path).unwrap_or_default(),
                 ));
+                self.tray.bypass = !self.eq.enabled;
                 self.trace.push(format!("apply error {}", err.message()));
                 Err(err)
             }
@@ -571,6 +587,8 @@ impl SimState {
                     "The Auto Wizard needs a playback device.".into(),
                 ));
             }
+            WizardSession::ensure_can_start(self.wizard.as_ref())?;
+            self.wizard_trial += 1;
         }
         let session = self.wizard.clone();
         let outcome = self.with_wizard(session, |wiz| match action {
@@ -583,6 +601,7 @@ impl SimState {
         match outcome {
             Ok(session) => {
                 if session.phase == WizardPhase::Saved {
+                    self.pre_wizard = None;
                     self.trace.push("wizard saved".into());
                 } else if session.phase == WizardPhase::Restored {
                     self.trace.push("wizard cancel".into());
@@ -633,6 +652,7 @@ impl SimState {
         self.eq = parse_config(&String::from_utf8_lossy(
             &fs::read(&self.config_path).unwrap_or_default(),
         ));
+        self.tray.bypass = !self.eq.enabled;
         Ok(())
     }
 
@@ -687,12 +707,48 @@ impl SimState {
         Ok(self.installer_json())
     }
 
+    fn snapshot_pre_attach_files(&self) -> BTreeMap<String, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        let Ok(entries) = fs::read_dir(&self.state_dir) else {
+            return files;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("pre-attach-") && name.ends_with(".cfg") {
+                if let Ok(bytes) = fs::read(entry.path()) {
+                    files.insert(name, bytes);
+                }
+            }
+        }
+        files
+    }
+
+    fn restore_pre_attach_files(&self, saved: &BTreeMap<String, Vec<u8>>) -> Result<(), AudioError> {
+        if let Ok(entries) = fs::read_dir(&self.state_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("pre-attach-")
+                    && name.ends_with(".cfg")
+                    && !saved.contains_key(&name)
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        for (name, bytes) in saved {
+            fs::write(self.state_dir.join(name), bytes).map_err(|_| AudioError::WriteFailure)?;
+        }
+        Ok(())
+    }
+
     fn save_world(&self) -> SavedWorld {
         SavedWorld {
             devices: self.devices.clone(),
             eq: self.eq.clone(),
             config_bytes: fs::read(&self.config_path).unwrap_or_default(),
             services_running: self.services_running,
+            pre_attach: self.pre_attach.clone(),
+            pre_attach_files: self.snapshot_pre_attach_files(),
         }
     }
 
@@ -700,12 +756,16 @@ impl SimState {
         let Some(saved) = self.pre_wizard.clone() else {
             return Ok(());
         };
+        let config = restore_config_bytes(&self.config_path, &saved.config_bytes);
+        let pre_attach_files = self.restore_pre_attach_files(&saved.pre_attach_files);
         self.devices = saved.devices;
         self.eq = saved.eq;
-        restore_config_bytes(&self.config_path, &saved.config_bytes)
-            .map_err(|_| AudioError::WriteFailure)?;
-        self.services_running = saved.services_running;
         self.tray.bypass = !self.eq.enabled;
+        self.services_running = saved.services_running;
+        self.pre_attach = saved.pre_attach;
+        config.map_err(|_| AudioError::WriteFailure)?;
+        pre_attach_files?;
+        self.pre_wizard = None;
         self.trace.push("wizard restore".into());
         Ok(())
     }
@@ -718,6 +778,7 @@ impl SimState {
         let _ = ApoRegistryBackend::restore(self, snapshot);
         restore_config_bytes(&self.config_path, config_bytes).map_err(|_| AudioError::WriteFailure)?;
         self.eq = parse_config(&String::from_utf8_lossy(config_bytes));
+        self.tray.bypass = !self.eq.enabled;
         Ok(())
     }
 
@@ -911,6 +972,8 @@ impl SimState {
             json::s(ApoMode::wizard_order()[session.mode_index.min(2)].as_str()),
         );
         map.insert("phase".into(), json::s(session.phase.as_str()));
+        map.insert("trial_id".into(), json::n(self.wizard_trial as f64));
+        map.insert("restore_pending".into(), json::b(session.restore_pending));
         map.insert(
             "error".into(),
             session

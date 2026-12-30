@@ -7,9 +7,6 @@ use eqapo_core::sim::{Fault, Fixture, SimEngine};
 fn prior_engine() -> SimEngine {
     let engine = SimEngine::new();
     engine.load_fixture(Fixture::Prior).unwrap();
-    engine.seed_config_bytes(
-        b"# EqApoModern enabled=true mode=Band15 preset=prior\nPreamp: -4.0 dB\nGraphicEQ: 25.0 0.0; 40.0 0.0; 63.0 0.0; 100.0 0.0; 160.0 0.0; 250.0 0.0; 400.0 0.0; 630.0 0.0; 1000.0 0.0; 1600.0 0.0; 2500.0 0.0; 4000.0 0.0; 6300.0 0.0; 10000.0 0.0; 16000.0 0.0\nInclude: custom.txt\n",
-    );
     engine
 }
 
@@ -27,17 +24,26 @@ fn comparable(engine: &SimEngine) -> String {
 #[test]
 fn prior_fixture_seeds_clsids_owner_acl_and_config() {
     let engine = prior_engine();
-    let snap = engine.snapshot().stringify();
-    assert!(snap.contains("{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"));
-    assert!(snap.contains("{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}"));
-    assert!(snap.contains("TrustedInstaller"));
-    assert!(snap.contains("admin-write"));
-    assert!(snap.contains("Include: custom.txt"));
-    let registry = engine.snapshot();
-    let ai04 = registry.get("registry").unwrap().get("AI-04").unwrap();
+    let snap = engine.snapshot();
+    let text = snap.stringify();
+    assert!(text.contains("Preamp: -4.0 dB"));
+    assert!(text.contains("Include: custom.txt"));
+    let ai04 = snap.get("registry").unwrap().get("AI-04").unwrap();
+    assert_eq!(ai04.get("owner").unwrap().as_str(), Some("TrustedInstaller"));
+    assert_eq!(ai04.get("acl").unwrap().as_str(), Some("admin-write"));
     let values = ai04.get("values").unwrap();
-    assert!(values.get("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5").unwrap() == &eqapo_core::json::Json::Null
-        || values.get("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5").is_some());
+    assert_eq!(
+        values.get("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},1").unwrap().as_str(),
+        Some("{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
+    );
+    assert_eq!(
+        values.get("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},2").unwrap().as_str(),
+        Some("{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}")
+    );
+    assert_eq!(
+        values.get("{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5").unwrap(),
+        &eqapo_core::json::Json::Null
+    );
 }
 
 #[test]
@@ -119,12 +125,28 @@ fn service_lock_retries_three_times_then_rolls_back() {
 }
 
 #[test]
-fn wizard_cancel_restores_pre_change_state() {
+fn wizard_rejects_duplicate_starts_and_restores_original_state() {
     let engine = prior_engine();
     let before = comparable(&engine);
     engine.wizard_action("start", Some("AI-04")).unwrap();
+    engine.put_tray(Some(true), None).unwrap();
+    let active = engine.snapshot();
+    let devices = engine.devices();
+    let devices = devices.get("devices").unwrap().as_arr().unwrap();
+    for (id, attached) in [("AI-04", true), ("AI-01", false)] {
+        let device = devices.iter().find(|d| d.get("id").unwrap().as_str() == Some(id)).unwrap();
+        assert_eq!(device.get("attached").unwrap().as_bool(), Some(attached));
+    }
+    for id in ["AI-01", "AI-04"] {
+        let err = engine.wizard_action("start", Some(id)).unwrap_err();
+        assert!(err.message().contains("already active"));
+        assert_eq!(engine.snapshot(), active);
+    }
     engine.wizard_action("cancel", None).unwrap();
     assert_eq!(comparable(&engine), before);
+    engine.wizard_action("start", Some("AI-01")).unwrap();
+    engine.wizard_action("confirm_heard", None).unwrap();
+    engine.wizard_action("start", Some("AI-04")).unwrap();
 }
 
 #[test]
@@ -147,6 +169,7 @@ fn wizard_exhaustion_restores_state() {
     let last = engine.wizard_action("report_not_heard", None).unwrap();
     assert_eq!(last.get("phase").unwrap().as_str(), Some("failed"));
     assert_eq!(comparable(&engine), before);
+    engine.wizard_action("start", Some("AI-04")).unwrap();
 }
 
 #[test]
@@ -468,4 +491,232 @@ fn serialized_config_writes_preserve_unrelated_lines() {
     let text = String::from_utf8(engine.config_bytes()).unwrap();
     assert!(text.contains("Include: custom.txt"));
     assert!(text.contains("100.0 3.0") || text.contains("100 3"));
+}
+
+#[test]
+fn wizard_start_faults_fail_cleanly_and_restore_state() {
+    for (fault, expected) in [
+        (Fault::UacCancel, eqapo_core::audio_service::AudioError::UacCancelled),
+        (Fault::ServiceLock, eqapo_core::audio_service::AudioError::ServiceLocked),
+        (Fault::WriteFailure, eqapo_core::audio_service::AudioError::WriteFailure),
+        (Fault::EndpointRemoved, eqapo_core::audio_service::AudioError::EndpointRemoved),
+    ] {
+        let engine = prior_engine();
+        let before = comparable(&engine);
+        engine.inject_fault(fault).unwrap();
+        let err = engine.wizard_action("start", Some("AI-04")).unwrap_err();
+        assert_eq!(err, expected, "start fault {fault:?}");
+        let snap = engine.snapshot();
+        let wizard = snap.get("wizard").unwrap();
+        assert_eq!(wizard.get("phase").unwrap().as_str(), Some("failed"), "start fault {fault:?}");
+        assert!(wizard.get("error").unwrap().as_str().is_some(), "start fault {fault:?}");
+        assert_eq!(comparable(&engine), before, "start fault {fault:?}");
+        assert!(engine.wizard_action("confirm_heard", None).is_err());
+        assert!(engine.wizard_action("cancel", None).is_err());
+    }
+}
+
+#[test]
+fn wizard_advance_faults_rollback_pre_wizard_and_mark_failed() {
+    for (fault, expected) in [
+        (Fault::UacCancel, eqapo_core::audio_service::AudioError::UacCancelled),
+        (Fault::ServiceLock, eqapo_core::audio_service::AudioError::ServiceLocked),
+        (Fault::WriteFailure, eqapo_core::audio_service::AudioError::WriteFailure),
+        (Fault::EndpointRemoved, eqapo_core::audio_service::AudioError::EndpointRemoved),
+    ] {
+        let engine = prior_engine();
+        let before = comparable(&engine);
+        engine.wizard_action("start", Some("AI-04")).unwrap();
+        engine.inject_fault(fault).unwrap();
+        let err = engine.wizard_action("report_not_heard", None).unwrap_err();
+        assert_eq!(err, expected, "advance fault {fault:?}");
+        let snap = engine.snapshot();
+        let wizard = snap.get("wizard").unwrap();
+        assert_eq!(wizard.get("phase").unwrap().as_str(), Some("failed"), "advance fault {fault:?}");
+        assert!(wizard.get("error").unwrap().as_str().is_some(), "advance fault {fault:?}");
+        assert_eq!(comparable(&engine), before, "advance fault {fault:?}");
+        assert!(engine.wizard_action("confirm_heard", None).is_err());
+        assert!(engine.wizard_action("cancel", None).is_err());
+    }
+}
+
+#[test]
+fn wizard_trial_id_survives_fixture_reset() {
+    let engine = prior_engine();
+    let first = engine.wizard_action("start", Some("AI-04")).unwrap();
+    let first_id = first.get("trial_id").unwrap().as_f64().unwrap();
+    engine.load_fixture(Fixture::Default).unwrap();
+    let second = engine.wizard_action("start", Some("AI-04")).unwrap();
+    let second_id = second.get("trial_id").unwrap().as_f64().unwrap();
+    assert_ne!(first_id, second_id);
+    assert_eq!(second.get("phase").unwrap().as_str(), Some("eq"));
+}
+
+#[test]
+fn tray_bypass_write_failure_keeps_tray_and_eq_in_sync() {
+    let engine = prior_engine();
+    let before_bytes = engine.config_bytes();
+    let before_tray = engine.get_tray();
+    let before_eq = engine.get_eq();
+    engine.inject_fault(Fault::WriteFailure).unwrap();
+
+    let err = engine.put_tray(Some(true), Some(true)).unwrap_err();
+    assert_eq!(err, eqapo_core::audio_service::AudioError::WriteFailure);
+    assert_eq!(engine.config_bytes(), before_bytes);
+    assert_eq!(engine.get_tray(), before_tray);
+    assert_eq!(engine.get_eq(), before_eq);
+}
+
+#[test]
+fn wizard_rejects_invalid_and_capture_ids_without_corrupting_active_trial() {
+    let engine = prior_engine();
+    let idle = engine.snapshot();
+    let oversized = "d".repeat(257);
+
+    assert_eq!(
+        engine.wizard_action("start", None).unwrap_err(),
+        eqapo_core::audio_service::AudioError::DeviceNotFound
+    );
+    assert_eq!(
+        engine.wizard_action("start", Some("")).unwrap_err(),
+        eqapo_core::audio_service::AudioError::DeviceNotFound
+    );
+    assert_eq!(
+        engine.wizard_action("start", Some("NOPE")).unwrap_err(),
+        eqapo_core::audio_service::AudioError::DeviceNotFound
+    );
+    assert!(engine
+        .wizard_action("start", Some(&oversized))
+        .unwrap_err()
+        .message()
+        .contains("too long"));
+    assert!(engine
+        .wizard_action("start", Some("MIC-01"))
+        .unwrap_err()
+        .message()
+        .contains("playback device"));
+    assert_eq!(engine.snapshot(), idle);
+
+    engine.wizard_action("start", Some("AI-04")).unwrap();
+    let active = engine.snapshot();
+
+    assert_eq!(
+        engine.wizard_action("start", None).unwrap_err(),
+        eqapo_core::audio_service::AudioError::DeviceNotFound
+    );
+    assert_eq!(
+        engine.wizard_action("start", Some("")).unwrap_err(),
+        eqapo_core::audio_service::AudioError::DeviceNotFound
+    );
+    assert_eq!(
+        engine.wizard_action("start", Some("NOPE")).unwrap_err(),
+        eqapo_core::audio_service::AudioError::DeviceNotFound
+    );
+    assert!(engine
+        .wizard_action("start", Some(&oversized))
+        .unwrap_err()
+        .message()
+        .contains("too long"));
+    assert!(engine
+        .wizard_action("start", Some("MIC-01"))
+        .unwrap_err()
+        .message()
+        .contains("playback device"));
+    assert_eq!(engine.snapshot(), active);
+
+    engine.wizard_action("report_not_heard", None).unwrap();
+    let saved = engine.wizard_action("confirm_heard", None).unwrap();
+    assert_eq!(saved.get("phase").unwrap().as_str(), Some("saved"));
+    assert_eq!(saved.get("mode").unwrap().as_str(), Some("SfxEfx"));
+}
+
+#[test]
+fn wizard_cancel_and_exhaustion_remove_stale_pre_attach_config() {
+    // 1) Wizard cancel on unattached device must not leave stale pre-attach-<id>.cfg on disk.
+    let engine = prior_engine();
+    engine.wizard_action("start", Some("AI-04")).unwrap();
+    engine.wizard_action("cancel", None).unwrap();
+
+    let mut edited = EqConfig::flat_15();
+    edited.preamp = 5.0;
+    engine.put_eq(edited).unwrap();
+    let edited_bytes = engine.config_bytes();
+    let edited_text = String::from_utf8(edited_bytes.clone()).unwrap();
+    assert!(edited_text.contains("Preamp: 5.0 dB"));
+    assert!(edited_text.contains("Include: custom.txt"));
+
+    engine
+        .apply(
+            "AI-04",
+            ApoMode::LfxGfx,
+            TroubleshootingFlags::default(),
+            true,
+        )
+        .unwrap();
+    engine
+        .apply(
+            "AI-04",
+            ApoMode::LfxGfx,
+            TroubleshootingFlags::default(),
+            false,
+        )
+        .unwrap();
+    assert_eq!(engine.config_bytes(), edited_bytes);
+
+    // 2) Wizard exhaustion on unattached device must also remove stale pre-attach-<id>.cfg.
+    engine.wizard_action("start", Some("AI-04")).unwrap();
+    engine.wizard_action("report_not_heard", None).unwrap();
+    engine.wizard_action("report_not_heard", None).unwrap();
+    engine.wizard_action("report_not_heard", None).unwrap();
+
+    let mut edited2 = EqConfig::flat_15();
+    edited2.preamp = 6.0;
+    engine.put_eq(edited2).unwrap();
+    let edited2_bytes = engine.config_bytes();
+    engine
+        .apply(
+            "AI-04",
+            ApoMode::SfxEfx,
+            TroubleshootingFlags::default(),
+            true,
+        )
+        .unwrap();
+    engine
+        .apply(
+            "AI-04",
+            ApoMode::SfxEfx,
+            TroubleshootingFlags::default(),
+            false,
+        )
+        .unwrap();
+    assert_eq!(engine.config_bytes(), edited2_bytes);
+
+    // 3) Already-attached device keeps its original pre-attach snapshot across wizard cancel.
+    let engine = prior_engine();
+    let original_bytes = engine.config_bytes();
+    engine
+        .apply(
+            "AI-04",
+            ApoMode::LfxGfx,
+            TroubleshootingFlags::default(),
+            true,
+        )
+        .unwrap();
+    let mut mid = EqConfig::flat_15();
+    mid.preamp = 2.0;
+    engine.put_eq(mid).unwrap();
+    engine.wizard_action("start", Some("AI-04")).unwrap();
+    engine.wizard_action("cancel", None).unwrap();
+    assert!(String::from_utf8(engine.config_bytes())
+        .unwrap()
+        .contains("Preamp: 2.0 dB"));
+    engine
+        .apply(
+            "AI-04",
+            ApoMode::LfxGfx,
+            TroubleshootingFlags::default(),
+            false,
+        )
+        .unwrap();
+    assert_eq!(engine.config_bytes(), original_bytes);
 }
