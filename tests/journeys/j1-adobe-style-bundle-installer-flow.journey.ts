@@ -35,6 +35,25 @@ journey('J1', ['desktop','phone'], 'Adobe style bundle installer flow', async ({
   await expect(page.getByRole('list', { name: 'Install steps' }).getByText(/Install EQ APO/)).toBeVisible();
 
   const button = (p:Page,name:string) => p.getByRole('button',{name,exact:true});
+  const progress = (p:Page) => p.getByRole('progressbar',{name:'Installation progress'});
+  function observeProgress(p:Page) {
+    return progress(p).evaluate(el=>new Promise<number[]>(resolve=>{
+      const bar = el as HTMLProgressElement;
+      const seen = [bar.value];
+      const observer = new MutationObserver(()=>{
+        seen.push(bar.value);
+        if (bar.value===100) {
+          observer.disconnect();
+          resolve(seen);
+        }
+      });
+      observer.observe(bar,{attributes:true,attributeFilter:['value']});
+    }));
+  }
+  function expectNonDecreasing(values:number[]) {
+    for (let i=1;i<values.length;i++)
+      expect(values[i]).toBeGreaterThanOrEqual(values[i-1]);
+  }
   const launch = 'Launch App & Auto Wizard';
   const trace = async () => (await snapshot(request)).trace.filter((s:string)=>s.startsWith('installer '));
   async function capture(name:string) {
@@ -74,11 +93,15 @@ journey('J1', ['desktop','phone'], 'Adobe style bundle installer flow', async ({
     });
     observer.observe(list,{subtree:true,childList:true,characterData:true});
   }));
+  const progressValues = observeProgress(page);
   await button(page,'Install').click();
   await expect(page.getByRole('status')).toHaveText('complete');
   expect(await transitions).toEqual(['Check package · active','Install Equalizer APO · active','Install EQ APO · active','Finish · active']);
+  const simProgress = await progressValues;
+  expectNonDecreasing(simProgress);
+  expect(simProgress).toEqual([0,25,50,75,100]);
   await expect(steps.getByRole('listitem').filter({hasText:'complete'})).toHaveCount(4);
-  await expect(page.getByRole('progressbar')).toHaveJSProperty('value',100);
+  await expect(progress(page)).toHaveJSProperty('value',100);
   expect(await trace()).toEqual(['installer /S']);
   await capture('completion');
   await checkPage(page);
@@ -122,6 +145,7 @@ journey('J1', ['desktop','phone'], 'Adobe style bundle installer flow', async ({
       await handoff(p);
     } else {
       await expect(p.getByRole('status')).toHaveText('idle');
+      await expect(progress(p)).toHaveJSProperty('value',0);
       await expect(button(p,launch)).toHaveCount(0);
       expect(await trace()).toEqual(['installer failure','installer reset']);
     }
@@ -179,6 +203,42 @@ journey('J1', ['desktop','phone'], 'Adobe style bundle installer flow', async ({
     await host.context().close();
   }
 
+  {
+    const host = await fresh();
+    let stage = 'ready';
+    let finish!:()=>void;
+    const waiting = new Promise<void>(resolve=>{finish=resolve});
+    await host.route('**/api/installer/*',async route=>{
+      if (route.request().url().endsWith('/start')) {
+        stage='verifying';
+        await waiting;
+        stage='complete';
+      }
+      const value = stage==='complete' ? 100 : stage==='installing_apo' ? 35 : 0;
+      await route.fulfill({json:{stage,present:stage==='complete',progress:value,launched:false,error:null}});
+    });
+    await host.goto('/installer');
+    await expect(host.getByRole('status')).toHaveText('ready');
+    await expect(progress(host)).toHaveJSProperty('value',0);
+    await checkPage(host);
+    const nativeProgress = observeProgress(host);
+    await button(host,'Install').click();
+    await expect(host.getByText('Check package · active')).toBeVisible();
+    stage = 'installing_apo';
+    await expect(host.getByText('Install Equalizer APO · active')).toBeVisible();
+    await expect(progress(host)).toHaveJSProperty('value',35);
+    finish();
+    await expect(host.getByRole('status')).toHaveText('complete');
+    await expect(button(host,launch)).toBeVisible();
+    const observed = await nativeProgress;
+    expectNonDecreasing(observed);
+    expect(observed).toContain(35);
+    expect(observed).toContain(50);
+    expect(observed).toContain(75);
+    expect(observed).toContain(100);
+    await host.context().close();
+  }
+
   const delayed = await fresh();
   await delayed.goto('/installer');
   await expect(delayed.getByRole('status')).toHaveText('idle');
@@ -203,18 +263,38 @@ journey('J1', ['desktop','phone'], 'Adobe style bundle installer flow', async ({
   await Promise.all(responses);
   await checkPage(delayed);
   await expect(delayed.getByRole('status')).toHaveText('idle');
+  await expect(progress(delayed)).toHaveJSProperty('value',0);
   await expect(button(delayed,launch)).toHaveCount(0);
   await delayed.context().close();
 
-  for (const error of ['Setup exited with code 42','Invalid SHA-256 for eqapo-modern.exe']) {
+  for (const [error, resetAction] of [
+    ['Setup exited with code 42','Abort'],
+    ['Invalid SHA-256 for eqapo-modern.exe','Reset'],
+  ] as const) {
     const host = await fresh();
-    await host.route('**/api/installer/start',route=>route.fulfill({json:{stage:'error',progress:35,error}}));
+    await host.route('**/api/installer/start',route=>route.fulfill({json:{stage:'error',progress:35,present:false,launched:false,error}}),{times:1});
     await host.goto('/installer');
     await button(host,'Install').click();
     await expect(host.getByRole('alert')).toContainText(error);
     await expect(host.getByRole('alert')).toContainText(error.includes('42')?'may have made changes':'new copy');
+    await expect(progress(host)).toHaveJSProperty('value',35);
     await expect(button(host,launch)).toHaveCount(0);
     await checkPage(host);
+    await button(host,resetAction).click();
+    await expect(host.getByRole('alert')).toHaveCount(0);
+    await expect(host.getByRole('status')).toHaveText('idle');
+    await expect(progress(host)).toHaveJSProperty('value',0);
+    const followUp = observeProgress(host);
+    await button(host,'Install').click();
+    await expect(host.getByRole('status')).toHaveText('complete');
+    await expect(button(host,launch)).toBeVisible();
+    const rerun = await followUp;
+    expectNonDecreasing(rerun);
+    expect(rerun[0]).toBe(0);
+    expect(rerun).toContain(25);
+    expect(rerun).toContain(50);
+    expect(rerun).toContain(75);
+    expect(rerun).toContain(100);
     await host.context().close();
   }
 });
