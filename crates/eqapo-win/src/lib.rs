@@ -496,6 +496,27 @@ pub fn wizard_gate(
     }
 }
 
+/// True when an inner apply still has recovery files that must replay first.
+pub fn pending_inner_recovery(state: &std::path::Path) -> Result<bool, String> {
+    for name in ["transaction", "apply.journal", "apply.journal.cfg"] {
+        if state.join(name).try_exists().map_err(|e| e.to_string())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Roll back `wizard.original` only after inner transaction recovery is gone.
+pub fn restore_pre_wizard_guarded(
+    state: &std::path::Path,
+    rollback: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if pending_inner_recovery(state)? {
+        return Err("Inner recovery is pending".into());
+    }
+    rollback()
+}
+
 /// Publication is part of the wizard step. If an inner transaction still
 /// needs recovery it must be replayed before the outer wizard snapshot.
 pub fn finish_wizard_step(
@@ -505,7 +526,7 @@ pub fn finish_wizard_step(
 ) -> Result<i32, String> {
     if result.is_err() &&
         state.join("wizard.original").try_exists().map_err(|e| e.to_string())? &&
-        !state.join("transaction").try_exists().map_err(|e| e.to_string())? {
+        !pending_inner_recovery(state)? {
         restore()?;
     }
     result

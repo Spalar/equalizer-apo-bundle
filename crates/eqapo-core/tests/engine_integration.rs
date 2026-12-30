@@ -245,6 +245,220 @@ fn mode_switch_restores_unused_original_slots() {
     );
 }
 
+fn wizard_phase(engine: &SimEngine) -> Option<String> {
+    engine
+        .snapshot()
+        .get("wizard")
+        .and_then(|w| w.get("phase"))
+        .and_then(|p| p.as_str())
+        .map(str::to_string)
+}
+
+fn tray_bypass(engine: &SimEngine) -> bool {
+    engine
+        .get_tray()
+        .get("bypass")
+        .and_then(|v| v.as_bool())
+        .unwrap()
+}
+
+fn eq_enabled(engine: &SimEngine) -> bool {
+    engine
+        .get_eq()
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap()
+}
+
+fn assert_pre_wizard_restored(engine: &SimEngine, before: &str, config: &[u8]) {
+    assert_eq!(comparable(engine), before);
+    assert_eq!(engine.config_bytes(), config);
+    let snap = engine.snapshot();
+    assert_eq!(
+        snap.get("services")
+            .unwrap()
+            .get("Audiosrv")
+            .unwrap()
+            .as_bool(),
+        Some(true)
+    );
+    assert_eq!(tray_bypass(engine), !eq_enabled(engine));
+    assert_eq!(wizard_phase(engine).as_deref(), Some("failed"));
+    assert!(!matches!(
+        wizard_phase(engine).as_deref(),
+        Some("bypass") | Some("eq")
+    ));
+}
+
+fn wizard_fault_on_start(fault: Fault, expected: eqapo_core::audio_service::AudioError) {
+    let engine = prior_engine();
+    let before = comparable(&engine);
+    let config = engine.config_bytes();
+    engine.inject_fault(fault).unwrap();
+    let err = engine.wizard_action("start", Some("AI-04")).unwrap_err();
+    assert_eq!(err, expected);
+    if fault == Fault::ServiceLock {
+        assert_eq!(engine.lock_attempts(), 3);
+    }
+    assert_pre_wizard_restored(&engine, &before, &config);
+}
+
+fn wizard_fault_on_mode_advance(fault: Fault, expected: eqapo_core::audio_service::AudioError) {
+    let engine = prior_engine();
+    let before = comparable(&engine);
+    let config = engine.config_bytes();
+    engine.wizard_action("start", Some("AI-04")).unwrap();
+    engine.inject_fault(fault).unwrap();
+    let err = engine.wizard_action("report_not_heard", None).unwrap_err();
+    assert_eq!(err, expected);
+    if fault == Fault::ServiceLock {
+        assert_eq!(engine.lock_attempts(), 3);
+    }
+    assert_pre_wizard_restored(&engine, &before, &config);
+}
+
+#[test]
+fn wizard_uac_cancel_on_start_restores_and_marks_failed() {
+    wizard_fault_on_start(
+        Fault::UacCancel,
+        eqapo_core::audio_service::AudioError::UacCancelled,
+    );
+}
+
+#[test]
+fn wizard_service_lock_on_start_restores_and_marks_failed() {
+    wizard_fault_on_start(
+        Fault::ServiceLock,
+        eqapo_core::audio_service::AudioError::ServiceLocked,
+    );
+}
+
+#[test]
+fn wizard_write_failure_on_start_restores_and_marks_failed() {
+    wizard_fault_on_start(
+        Fault::WriteFailure,
+        eqapo_core::audio_service::AudioError::WriteFailure,
+    );
+}
+
+#[test]
+fn wizard_uac_cancel_on_mode_advance_restores_and_marks_failed() {
+    wizard_fault_on_mode_advance(
+        Fault::UacCancel,
+        eqapo_core::audio_service::AudioError::UacCancelled,
+    );
+}
+
+#[test]
+fn wizard_service_lock_on_mode_advance_restores_and_marks_failed() {
+    wizard_fault_on_mode_advance(
+        Fault::ServiceLock,
+        eqapo_core::audio_service::AudioError::ServiceLocked,
+    );
+}
+
+#[test]
+fn wizard_write_failure_on_mode_advance_restores_and_marks_failed() {
+    wizard_fault_on_mode_advance(
+        Fault::WriteFailure,
+        eqapo_core::audio_service::AudioError::WriteFailure,
+    );
+}
+
+fn bypass_during_wizard(engine: &SimEngine) {
+    engine.wizard_action("start", Some("AI-04")).unwrap();
+    engine.put_tray(Some(true), None).unwrap();
+    assert!(tray_bypass(engine));
+    assert!(!eq_enabled(engine));
+}
+
+#[test]
+fn wizard_cancel_after_tray_bypass_restores_tray_and_eq() {
+    let engine = prior_engine();
+    bypass_during_wizard(&engine);
+    engine.wizard_action("cancel", None).unwrap();
+    assert!(!tray_bypass(&engine));
+    assert!(eq_enabled(&engine));
+    assert_eq!(tray_bypass(&engine), !eq_enabled(&engine));
+}
+
+#[test]
+fn wizard_fault_after_tray_bypass_restores_tray_and_eq() {
+    let engine = prior_engine();
+    bypass_during_wizard(&engine);
+    engine.inject_fault(Fault::WriteFailure).unwrap();
+    let err = engine.wizard_action("report_not_heard", None).unwrap_err();
+    assert_eq!(err, eqapo_core::audio_service::AudioError::WriteFailure);
+    assert!(!tray_bypass(&engine));
+    assert!(eq_enabled(&engine));
+    assert_eq!(wizard_phase(&engine).as_deref(), Some("failed"));
+    assert_eq!(tray_bypass(&engine), !eq_enabled(&engine));
+}
+
+#[test]
+fn wizard_cancel_restores_pre_wizard_tray_bypass() {
+    let engine = prior_engine();
+    engine.put_tray(Some(true), None).unwrap();
+    assert!(tray_bypass(&engine));
+    assert!(!eq_enabled(&engine));
+    engine.wizard_action("start", Some("AI-04")).unwrap();
+    engine.put_tray(Some(false), None).unwrap();
+    assert!(!tray_bypass(&engine));
+    engine.wizard_action("cancel", None).unwrap();
+    assert!(tray_bypass(&engine));
+    assert!(!eq_enabled(&engine));
+    assert_eq!(tray_bypass(&engine), !eq_enabled(&engine));
+}
+
+#[test]
+fn put_tray_bypass_success_syncs_eq_and_config() {
+    let engine = prior_engine();
+    let before = engine.config_bytes();
+    engine.put_tray(Some(true), None).unwrap();
+    assert!(tray_bypass(&engine));
+    assert!(!eq_enabled(&engine));
+    assert_ne!(engine.config_bytes(), before);
+    let parsed = parse_config(&String::from_utf8(engine.config_bytes()).unwrap());
+    assert!(!parsed.enabled);
+}
+
+#[test]
+fn put_tray_write_failure_leaves_tray_eq_and_config_unchanged() {
+    let engine = prior_engine();
+    let before_config = engine.config_bytes();
+    let before_bypass = tray_bypass(&engine);
+    let before_enabled = eq_enabled(&engine);
+    engine.inject_fault(Fault::WriteFailure).unwrap();
+    let err = engine.put_tray(Some(true), None).unwrap_err();
+    assert_eq!(err, eqapo_core::audio_service::AudioError::WriteFailure);
+    assert_eq!(tray_bypass(&engine), before_bypass);
+    assert_eq!(eq_enabled(&engine), before_enabled);
+    assert_eq!(engine.config_bytes(), before_config);
+    assert_eq!(tray_bypass(&engine), !eq_enabled(&engine));
+}
+
+#[test]
+fn put_tray_write_failure_leaves_launch_at_startup_unchanged() {
+    let engine = prior_engine();
+    let before_launch = engine
+        .get_tray()
+        .get("launch_at_startup")
+        .and_then(|v| v.as_bool())
+        .unwrap();
+    engine.inject_fault(Fault::WriteFailure).unwrap();
+    let err = engine.put_tray(Some(true), Some(true)).unwrap_err();
+    assert_eq!(err, eqapo_core::audio_service::AudioError::WriteFailure);
+    assert!(!tray_bypass(&engine));
+    assert!(eq_enabled(&engine));
+    assert_eq!(
+        engine
+            .get_tray()
+            .get("launch_at_startup")
+            .and_then(|v| v.as_bool()),
+        Some(before_launch)
+    );
+}
+
 #[test]
 fn serialized_config_writes_preserve_unrelated_lines() {
     let engine = prior_engine();

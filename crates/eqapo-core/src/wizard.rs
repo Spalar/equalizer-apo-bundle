@@ -150,28 +150,34 @@ impl<H: WizardHost> AutoWizard<H> {
             )
         };
         if !self.host.device_present(&device_id) {
-            self.host.restore_pre_wizard()?;
-            if let Some(session) = self.session.as_mut() {
-                session.phase = WizardPhase::Failed;
-                session.error = Some(AudioError::EndpointRemoved.message());
-            }
-            return Err(AudioError::EndpointRemoved);
+            return self.fail_and_restore(AudioError::EndpointRemoved);
         }
-        self.host.apply_mode(&device_id, mode)?;
+        if let Err(err) = self.host.apply_mode(&device_id, mode) {
+            return self.fail_and_restore(err);
+        }
         if !self.host.device_present(&device_id) {
-            self.host.restore_pre_wizard()?;
-            if let Some(session) = self.session.as_mut() {
-                session.phase = WizardPhase::Failed;
-                session.error = Some(AudioError::EndpointRemoved.message());
-            }
-            return Err(AudioError::EndpointRemoved);
+            return self.fail_and_restore(AudioError::EndpointRemoved);
         }
-        self.host.play_ab(&device_id, false)?;
-        self.host.play_ab(&device_id, true)?;
+        if let Err(err) = self.host.play_ab(&device_id, false) {
+            return self.fail_and_restore(err);
+        }
+        if let Err(err) = self.host.play_ab(&device_id, true) {
+            return self.fail_and_restore(err);
+        }
         if let Some(session) = self.session.as_mut() {
             session.phase = WizardPhase::Eq;
         }
         Ok(())
+    }
+
+    /// Restore the pre-wizard snapshot, mark the session Failed, and keep `err`.
+    fn fail_and_restore(&mut self, err: AudioError) -> Result<(), AudioError> {
+        let _ = self.host.restore_pre_wizard();
+        if let Some(session) = self.session.as_mut() {
+            session.phase = WizardPhase::Failed;
+            session.error = Some(err.message());
+        }
+        Err(err)
     }
 
     fn ensure_live(&self) -> Result<(), AudioError> {
@@ -200,6 +206,23 @@ mod tests {
         restored: bool,
         modes: Vec<ApoMode>,
         fail_all: bool,
+        fail_apply: Option<AudioError>,
+        fail_play: Option<AudioError>,
+        fail_restore: bool,
+    }
+
+    impl Host {
+        fn ready() -> Self {
+            Self {
+                present: true,
+                restored: false,
+                modes: Vec::new(),
+                fail_all: false,
+                fail_apply: None,
+                fail_play: None,
+                fail_restore: false,
+            }
+        }
     }
 
     impl WizardHost for Host {
@@ -207,13 +230,22 @@ mod tests {
             Ok(())
         }
         fn apply_mode(&mut self, _device_id: &str, mode: ApoMode) -> Result<(), AudioError> {
+            if let Some(err) = self.fail_apply.clone() {
+                return Err(err);
+            }
             self.modes.push(mode);
             Ok(())
         }
         fn play_ab(&mut self, _device_id: &str, _eq_on: bool) -> Result<(), AudioError> {
+            if let Some(err) = self.fail_play.clone() {
+                return Err(err);
+            }
             Ok(())
         }
         fn restore_pre_wizard(&mut self) -> Result<(), AudioError> {
+            if self.fail_restore {
+                return Err(AudioError::Other("pending inner transaction".into()));
+            }
             self.restored = true;
             Ok(())
         }
@@ -225,14 +257,19 @@ mod tests {
         }
     }
 
+    fn assert_failed(wiz: &AutoWizard<Host>, err: &AudioError) {
+        let session = wiz.session().unwrap();
+        assert_eq!(session.phase, WizardPhase::Failed);
+        assert_eq!(session.error.as_deref(), Some(err.message().as_str()));
+        assert!(!matches!(
+            session.phase,
+            WizardPhase::Bypass | WizardPhase::Eq
+        ));
+    }
+
     #[test]
     fn auto_wizard_cycles_and_cancel_restores() {
-        let mut wiz = AutoWizard::new(Host {
-            present: true,
-            restored: false,
-            modes: Vec::new(),
-            fail_all: false,
-        });
+        let mut wiz = AutoWizard::new(Host::ready());
         wiz.start("AI-01").unwrap();
         assert_eq!(wiz.host().modes, vec![ApoMode::LfxGfx]);
         wiz.report_not_heard().unwrap();
@@ -240,5 +277,50 @@ mod tests {
         wiz.cancel().unwrap();
         assert!(wiz.host().restored);
         assert_eq!(wiz.session().unwrap().phase, WizardPhase::Restored);
+    }
+
+    #[test]
+    fn start_apply_mode_error_restores_and_marks_failed() {
+        let mut host = Host::ready();
+        host.fail_apply = Some(AudioError::UacCancelled);
+        let mut wiz = AutoWizard::new(host);
+        let err = wiz.start("AI-01").unwrap_err();
+        assert_eq!(err, AudioError::UacCancelled);
+        assert!(wiz.host().restored);
+        assert_failed(&wiz, &err);
+    }
+
+    #[test]
+    fn start_play_ab_error_restores_and_marks_failed() {
+        let mut host = Host::ready();
+        host.fail_play = Some(AudioError::Other("playback failed".into()));
+        let mut wiz = AutoWizard::new(host);
+        let err = wiz.start("AI-01").unwrap_err();
+        assert_eq!(err, AudioError::Other("playback failed".into()));
+        assert!(wiz.host().restored);
+        assert_failed(&wiz, &err);
+    }
+
+    #[test]
+    fn report_not_heard_apply_mode_error_restores_and_marks_failed() {
+        let mut wiz = AutoWizard::new(Host::ready());
+        wiz.start("AI-01").unwrap();
+        wiz.host_mut().fail_apply = Some(AudioError::ServiceLocked);
+        let err = wiz.report_not_heard().unwrap_err();
+        assert_eq!(err, AudioError::ServiceLocked);
+        assert!(wiz.host().restored);
+        assert_failed(&wiz, &err);
+    }
+
+    #[test]
+    fn restore_error_still_marks_failed_with_original_error() {
+        let mut host = Host::ready();
+        host.fail_apply = Some(AudioError::WriteFailure);
+        host.fail_restore = true;
+        let mut wiz = AutoWizard::new(host);
+        let err = wiz.start("AI-01").unwrap_err();
+        assert_eq!(err, AudioError::WriteFailure);
+        assert!(!wiz.host().restored);
+        assert_failed(&wiz, &err);
     }
 }
