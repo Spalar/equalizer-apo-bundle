@@ -532,6 +532,75 @@ mod recovery {
         fs::remove_dir_all(state).unwrap();
     }
 
+    fn rollback_original(state: &Path) -> Result<(), String> {
+        let original = state.join("wizard.original");
+        let bytes = fs::read(&original).map_err(|e| e.to_string())?;
+        fs::write(state.join("config.txt"), &bytes).map_err(|e| e.to_string())?;
+        fs::remove_file(&original).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn restore_pre_wizard_guarded_refuses_pending_inner_recovery() {
+        let pending = [
+            vec!["transaction"],
+            vec!["apply.journal"],
+            vec!["apply.journal.cfg"],
+            vec!["transaction", "apply.journal"],
+            vec!["transaction", "apply.journal.cfg"],
+            vec!["apply.journal", "apply.journal.cfg"],
+            vec!["transaction", "apply.journal", "apply.journal.cfg"],
+        ];
+        for files in pending {
+            let state = directory(&format!("guard-{}", files.join("-")));
+            fs::write(state.join("wizard.original"), b"before").unwrap();
+            fs::write(state.join("config.txt"), b"changed").unwrap();
+            for name in &files {
+                fs::write(state.join(name), b"pending").unwrap();
+            }
+            let mut rolled_back = false;
+            let err = restore_pre_wizard_guarded(&state, || {
+                rolled_back = true;
+                rollback_original(&state)
+            })
+            .unwrap_err();
+            assert_eq!(err, "Inner recovery is pending");
+            assert!(!rolled_back);
+            assert_eq!(fs::read(state.join("wizard.original")).unwrap(), b"before");
+            assert_eq!(fs::read(state.join("config.txt")).unwrap(), b"changed");
+            for name in &files {
+                assert!(state.join(name).exists());
+            }
+            let skipped = finish_wizard_step(&state, Err("wizard failed".into()), || {
+                rolled_back = true;
+                rollback_original(&state)
+            });
+            assert_eq!(skipped.unwrap_err(), "wizard failed");
+            assert!(!rolled_back);
+            assert!(state.join("wizard.original").exists());
+            fs::remove_dir_all(state).unwrap();
+        }
+    }
+
+    #[test]
+    fn restore_pre_wizard_guarded_restores_once_inner_recovery_is_gone() {
+        let state = directory("guard-clear");
+        fs::write(state.join("wizard.original"), b"before").unwrap();
+        fs::write(state.join("config.txt"), b"changed").unwrap();
+        fs::write(state.join("transaction"), b"pending").unwrap();
+        fs::write(state.join("apply.journal"), b"pending").unwrap();
+        fs::write(state.join("apply.journal.cfg"), b"pending").unwrap();
+        assert!(restore_pre_wizard_guarded(&state, || rollback_original(&state)).is_err());
+        assert!(state.join("wizard.original").exists());
+        fs::remove_file(state.join("transaction")).unwrap();
+        fs::remove_file(state.join("apply.journal")).unwrap();
+        fs::remove_file(state.join("apply.journal.cfg")).unwrap();
+        restore_pre_wizard_guarded(&state, || rollback_original(&state)).unwrap();
+        assert_eq!(fs::read(state.join("config.txt")).unwrap(), b"before");
+        assert!(!state.join("wizard.original").exists());
+        fs::remove_dir_all(state).unwrap();
+    }
+
     #[test]
     fn reopened_session_blocks_conflicting_clients_until_finished() {
         let data = [&[1u8][..], ID.as_bytes()].concat();

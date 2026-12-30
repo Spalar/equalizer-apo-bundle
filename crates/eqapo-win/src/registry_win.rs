@@ -861,7 +861,10 @@ impl WizardHost for Backend {
     }
 
     fn restore_pre_wizard(&mut self) -> Result<(), AudioError> {
-        rollback(&self.state.join("wizard.original"), &self.config, false).map_err(AudioError::Other)
+        crate::restore_pre_wizard_guarded(&self.state, || {
+            rollback(&self.state.join("wizard.original"), &self.config, false)
+        })
+        .map_err(AudioError::Other)
     }
 
     fn device_present(&self, id: &str) -> bool {

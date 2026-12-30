@@ -233,7 +233,6 @@ impl SimEngine {
     pub fn put_tray(&self, bypass: Option<bool>, launch: Option<bool>) -> Result<Json, AudioError> {
         let mut state = self.lock();
         if let Some(v) = bypass {
-            state.tray.bypass = v;
             let mut eq = state.eq.clone();
             eq.enabled = !v;
             state.write_eq(eq)?;
@@ -706,6 +705,7 @@ impl SimState {
         restore_config_bytes(&self.config_path, &saved.config_bytes)
             .map_err(|_| AudioError::WriteFailure)?;
         self.services_running = saved.services_running;
+        self.tray.bypass = !self.eq.enabled;
         self.trace.push("wizard restore".into());
         Ok(())
     }
