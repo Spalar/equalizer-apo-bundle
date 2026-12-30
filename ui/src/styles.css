@@ -171,10 +171,21 @@ dialog::backdrop { background:var(--scrim) }
 p,li { max-width:65ch; overflow-wrap:anywhere }
 [role=alert] { border-inline-start:var(--space-4) solid var(--error); padding:var(--space-12); background:var(--raised) }
 .skeleton { background:var(--surface); min-height:32rem; padding:var(--pad) }
-.install { max-width:36rem; margin:var(--space-32) auto; padding:var(--space-32) }
-.install h1 { font-size:var(--text-h1); color:var(--accent-11); margin-bottom:var(--space-16) }
+.install { max-width:36rem; margin:var(--space-16) auto; padding:var(--space-24) }
+.install h1 { font-size:var(--text-h1); color:var(--accent-11); margin-bottom:var(--space-8) }
+.install h2 { margin-block:var(--space-16) var(--space-8) }
+.install section { display:grid; gap:var(--space-8) }
+.install ul { margin:0; padding-inline-start:var(--space-24) }
+.install li[aria-current] { color:var(--accent-11); font-weight:600 }
+.install .steps { display:grid; gap:var(--space-4); justify-content:stretch; padding-block:var(--space-8); padding-inline-start:var(--space-24); grid-auto-rows:1fr }
+.install .steps li { padding:var(--space-4); border-radius:var(--radius-small) }
+.install section p { margin:0 }
+.install section p,.install-message { min-block-size:3em }
+.install [role=status] { position:absolute; inline-size:1px; block-size:1px; overflow:hidden; clip-path:inset(50%) }
+.install .row:last-child { position:sticky; inset-block-end:0; background:var(--raised); padding-block:var(--space-8) }
 progress { width:100% }
 @media(min-width:640px) {
+  .install .steps { grid-template-columns:repeat(2,minmax(0,1fr)) }
   :root { --pad:var(--space-24) }
   nav { position:static }
   [role=tab] { flex:none; padding-inline:var(--space-24) }

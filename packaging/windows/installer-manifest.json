@@ -1,0 +1,22 @@
+{
+  "product": "EQ APO",
+  "version": "0.1.0",
+  "registry": "https://index.crates.io",
+  "equalizer_apo": {
+    "name": "Equalizer APO",
+    "version": "1.4.2",
+    "file": "EqualizerAPO-x64-1.4.2.exe",
+    "url": "https://sourceforge.net/projects/equalizerapo/files/1.4.2/EqualizerAPO-x64-1.4.2.exe/download",
+    "sha256": "7403be7427bbe1936a40dded082829b6e217fc4f5990fee5cba501f0ae055afa",
+    "sha256_source": "Chocolatey equalizerapo 1.4.2 checksum64",
+    "silent_arg": "/S",
+    "license": "GPL-2.0",
+    "corresponding_source": "EqualizerAPO-1.4.2-source.zip"
+  },
+  "artifacts": [
+    "eqapo-modern.exe",
+    "eqapo-bootstrap.exe",
+    "eqapo-setup.exe",
+    "eqapo-elevated-helper.exe"
+  ]
+}
