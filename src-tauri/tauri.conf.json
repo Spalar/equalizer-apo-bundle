@@ -1,0 +1,15 @@
+{
+  "productName": "Equalizer APO Modern",
+  "version": "0.1.0",
+  "identifier": "com.eqapomodern.app",
+  "build": { "frontendDist": "../ui/dist" },
+  "app": {
+    "windows": [],
+    "withGlobalTauri": true,
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-src 'none'; base-uri 'none'",
+      "capabilities": ["default"]
+    }
+  },
+  "bundle": { "active": false, "icon": ["target/eqapo.ico"] }
+}

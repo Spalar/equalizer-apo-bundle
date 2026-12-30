@@ -1,4 +1,4 @@
 [workspace]
-members = ["crates/eqapo-core", "crates/eqapo-sim-server"]
+members = ["crates/eqapo-core", "crates/eqapo-sim-server", "crates/eqapo-win"]
 exclude = ["src-tauri"]
 resolver = "2"

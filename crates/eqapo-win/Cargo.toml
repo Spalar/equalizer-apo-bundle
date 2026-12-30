@@ -1,0 +1,8 @@
+[package]
+name = "eqapo-win"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[dependencies]
+eqapo-core = { path = "../eqapo-core" }

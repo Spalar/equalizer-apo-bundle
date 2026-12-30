@@ -1,0 +1,575 @@
+use eqapo_win::{ *, installer::* };
+use eqapo_core::json::{ self, Json };
+
+#[test]
+fn test_pipe_open_mode_includes_inbound_and_first_instance() {
+    assert_eq!(PIPE_ACCESS_INBOUND, 0x0000_0001);
+    assert_eq!(FILE_FLAG_FIRST_PIPE_INSTANCE, 0x0008_0000);
+    assert_eq!(
+        TEST_PIPE_OPEN_MODE & PIPE_ACCESS_INBOUND,
+        PIPE_ACCESS_INBOUND
+    );
+    assert_eq!(
+        TEST_PIPE_OPEN_MODE & FILE_FLAG_FIRST_PIPE_INSTANCE,
+        FILE_FLAG_FIRST_PIPE_INSTANCE
+    );
+    assert_eq!(TEST_PIPE_OPEN_MODE, 0x0008_0001);
+}
+
+#[test]
+fn invalid_requests_never_reach_the_backend() {
+    let mut calls = 0;
+    for (method, route, body) in [
+        ("PUT", "eq", "[]"),
+        ("PUT", "eq", "null"),
+        ("PUT", "eq", &" ".repeat(65537)),
+        ("PUT", "eq", r#"{"config_path":"C:/other"}"#),
+        ("PUT", "eq", &format!(r#"{{"preset_name":"{}"}}"#, "x".repeat(65))),
+        (
+            "PUT",
+            "eq",
+            &format!(r#"{{"bands":[{}]}}"#, vec![r#"{"freq":32,"gain":1}"#;65].join(",")),
+        ),
+        ("POST", "apply", r#"{"device_id":"../other"}"#),
+        ("POST", "apply", r#"{"device_id":"AI-01","flags":{"unknown":true}}"#),
+        ("POST", "apply", r#"{"device_id":"AI-01","flags":{"install_pre_mix":1}}"#),
+        ("POST", "apply", &format!(r#"{{"device_id":"{}"}}"#, "a".repeat(257))),
+        ("POST", "apply", "{}"),
+        ("POST", "installer/start", "{}"),
+        ("GET", "installer/status", "{}"),
+        ("POST", "installer/reset", "{}"),
+        ("POST", "installer/launch", "{}"),
+        ("POST", "sim/fault", "{}"),
+        ("GET", "sim/state", "{}"),
+        ("PUT", "sim/state", "{}"),
+    ] {
+        let (status, value) = dispatch(method, &format!("/api/{route}"), body, |_| {
+            calls += 1;
+            Ok(Json::Null)
+        });
+        assert_eq!(status, 400, "{route}");
+        assert!(value.get("error").is_some());
+    }
+    assert_eq!(calls, 0);
+}
+
+#[test]
+fn tray_discards_paths() {
+    let (_, v) = dispatch(
+        "PUT",
+        "/api/tray",
+        r#"{"path":"evil.exe","launch_at_startup":true}"#,
+        |op| {
+            assert!(matches!(op, Request::Tray(None, Some(true))));
+            Ok(json::b(true))
+        }
+    );
+    assert_eq!(v, json::b(true));
+}
+#[derive(Default)]
+struct Fake {
+    present: bool,
+    digests: [u8; 4],
+    events: Vec<&'static str>,
+    fail: i32,
+}
+
+impl Worker for Fake {
+    fn present(&self) -> Result<bool, String> {
+        Ok(self.present)
+    }
+
+    fn digest(&self, p: Payload) -> Result<Digest, String> {
+        Ok([self.digests[p as usize]; 32])
+    }
+
+    fn setup(&mut self, skip: bool) -> Result<i32, String> {
+        if !skip {
+            self.events.push("/S");
+            self.present = true;
+        }
+        self.events.push("install");
+        Ok(self.fail)
+    }
+
+    fn launch(&mut self) -> Result<(), String> {
+        self.events.push("--wizard");
+        Ok(())
+    }
+}
+
+fn plan() -> BundleInstallPlan {
+    BundleInstallPlan::new([[1; 32]; 4])
+}
+
+fn worker() -> Fake {
+    Fake { digests: [1; 4], ..Fake::default() }
+}
+
+#[test]
+fn bad_worker_or_payload_never_elevates() {
+    for i in 0..4 {
+        let mut w = worker();
+        w.digests[i] = 2;
+        let mut p = plan();
+        assert!(p.start(&mut w, |_| {}).is_err());
+        assert!(p.launch(&mut w).is_err());
+        assert!(w.events.is_empty());
+    }
+}
+
+#[test]
+fn failure_retry_abort_and_single_launch() {
+    let mut w = worker();
+    let mut p = plan();
+    p.abort();
+    assert!(p.start(&mut w, |_| {}).is_err());
+    assert!(w.events.is_empty());
+    p.reset();
+    w.fail = 42;
+    assert!(p.start(&mut w, |_| {}).is_err());
+    assert_eq!(p.status.exit_code, Some(42));
+    assert!(p.launch(&mut w).is_err());
+    w.fail = 0;
+    p.reset();
+    let mut events = Vec::new();
+    p.start(&mut w, |s| events.push((s.sequence, s.progress))).unwrap();
+    assert!(events.windows(2).all(|x| x[0].0 < x[1].0 && x[0].1 <= x[1].1));
+    assert_eq!(events.last().unwrap().1, 100);
+    p.launch(&mut w).unwrap();
+    assert!(p.launch(&mut w).is_err());
+    assert_eq!(w.events, ["/S", "install", "install", "--wizard"]);
+}
+
+#[test]
+fn fresh_and_existing() {
+    for present in [true, false] {
+        let mut w = worker();
+        w.present = present;
+        let mut p = plan();
+        p.start(&mut w, |_| {}).unwrap();
+        assert_eq!(w.events.contains(&"/S"), !present);
+        assert_eq!(w.events.last(), Some(&"install"));
+    }
+}
+
+#[test]
+fn helper_rejects_setup_unknown_paths_and_malformed_operations() {
+    let mut writes = 0;
+    for (op, body) in [
+        ("setup", "{}"),
+        ("execute", "{}"),
+        ("restore", r#"{"path":"evil"}"#),
+        ("read", r#"{"ConfigPath":"evil"}"#),
+        ("write", r#"{"config_path":"evil"}"#),
+        ("apply", r#"{"attach":true}"#),
+        ("apply", r#"{"device_id":"AI-01","mode":"invalid"}"#),
+        ("wizard", r#"{"action":"start"}"#),
+    ] {
+        if audio_command(op, body).is_ok() {
+            writes += 1;
+        }
+    }
+    assert_eq!(writes, 0);
+    assert!(matches!(audio_command("write", r#"{"preamp":-3}"#), Ok(AudioCommand::Write(_))));
+}
+
+#[test]
+fn trusted_records_fail_closed_before_recovery() {
+    let trusted = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+    let writable = "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FW;;;BU)";
+    let mut record = vec![7;32];
+    record.extend(b"original");
+    let digest = |v: &[u8]| Ok(if v == b"original" { [7; 32] } else { [8; 32] });
+    assert_eq!(trusted_record(trusted, false, &record, digest).unwrap(), b"original");
+    let mut writes = 0;
+    for (acl, link) in [
+        (writable, false),
+        (trusted, true),
+        ("O:BUD:(A;;FA;;;BA)", false),
+        ("O:BAD:NO_ACCESS_CONTROL", false),
+    ] {
+        if trusted_record(acl, link, &record, digest).is_ok() {
+            writes += 1;
+        }
+    }
+    record[32] ^= 1;
+    if trusted_record(trusted, false, &record, digest).is_ok() {
+        writes += 1;
+    }
+    assert_eq!(writes, 0);
+}
+
+#[test]
+fn each_mode_preserves_absences_and_applies_only_requested_slots() {
+    use eqapo_core::registry::*;
+    for (mode, pre, post) in [
+        (ApoMode::LfxGfx, LFX, GFX),
+        (ApoMode::SfxMfx, SFX, MFX),
+        (ApoMode::SfxEfx, SFX, EFX),
+    ] {
+        let original = FxPropertiesSnapshot {
+            device_id: "AI-04".into(),
+            values: [
+                (pre.into(), Some("child".into())),
+                (post.into(), None),
+                ("unrelated".into(), Some("keep".into())),
+            ].into(),
+            owner: "SYSTEM".into(),
+            acl: "admin".into(),
+            attached: false,
+            mode,
+            flags: Default::default(),
+        };
+        let mut f = TroubleshootingFlags::default();
+        let v = hook_values(&original, mode, &f);
+        assert_eq!(v[pre].as_deref(), Some(PREMIX_CLSID));
+        assert_eq!(v[post].as_deref(), Some(POSTMIX_CLSID));
+        assert_eq!(v[CHILD_LFX].as_deref(), Some("child"));
+        assert_eq!(v[CHILD_GFX], None);
+        f.install_post_mix = false;
+        f.use_original_pre_mix = false;
+        f.allow_silent_buffer_modification = true;
+        let v = hook_values(&original, mode, &f);
+        assert_eq!(v[post], None);
+        assert_eq!(v[CHILD_LFX], None);
+        assert_eq!(v["unrelated"].as_deref(), Some("keep"));
+        assert_eq!(v["AllowSilentBufferModification"].as_deref(), Some("1"));
+        assert_eq!(original.values[pre].as_deref(), Some("child"));
+    }
+}
+#[cfg(windows)]
+#[test]
+fn bcrypt_known_answers_and_modified_payload() {
+    assert_eq!(
+        sha256(b"").unwrap(),
+        pin(Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")).unwrap()
+    );
+    let abc = pin(
+        Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    ).unwrap();
+    assert_eq!(sha256(b"abc").unwrap(), abc);
+    assert_ne!(sha256(b"abd").unwrap(), abc);
+}
+
+#[test]
+fn audition_restores_original_gains_even_on_removal() {
+    let dir = std::env::temp_dir().join(format!("eqapo-audition-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("config.txt");
+    let original = b"Preamp: -3 dB\r\nGraphicEQ: 100 4; 200 -2\r\n";
+    std::fs::write(&config, original).unwrap();
+    for enabled in [false, true] {
+        let result = audition(&config, &dir, enabled, || {
+            let cfg = eqapo_core::parse_config(&std::fs::read_to_string(&config).unwrap());
+            assert_eq!(cfg.enabled, enabled);
+            assert_eq!(cfg.preamp, if enabled { -12.0 } else { 0.0 });
+            if enabled { Err("endpoint_removed".into()) } else { Ok(()) }
+        });
+        assert_eq!(result.is_err(), enabled);
+        assert_eq!(std::fs::read(&config).unwrap(), original);
+    }
+    std::fs::remove_file(config).unwrap();
+    std::fs::remove_file(dir.join("config.txt.bak")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn removed_endpoint_never_reaches_elevation_or_the_default_device() {
+    let mut launches = 0;
+    for (operation, request) in [
+        ("apply", r#"{"device_id":"AI-04"}"#),
+        ("wizard", r#"{"action":"start","device_id":"AI-04"}"#),
+    ] {
+        let command = audio_command(operation, request).unwrap();
+        let result = command.check_endpoint(|id| {
+            assert_eq!(id, "AI-04");
+            id == "AI-01"
+        }).map(|_| launches += 1);
+        assert_eq!(result.unwrap_err(), "endpoint_removed");
+    }
+    assert_eq!(launches, 0);
+}
+
+#[test]
+fn install_storage_can_be_read_but_not_changed_by_users() {
+    let allowed = "O:BAD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;0x1200a9;;;BU)";
+    assert!(protected_install_acl(allowed));
+    assert!(!admin_acl(allowed));
+    assert!(!protected_install_acl(&format!("{allowed}(A;ID;FW;;;BU)")));
+    assert!(!protected_install_acl("O:BUD:AI(A;ID;FA;;;BA)"));
+}
+
+#[test]
+fn journal_intent_and_original_bytes_are_bound_to_the_snapshot() {
+    use eqapo_core::registry::*;
+    let snapshot = FxPropertiesSnapshot {
+        device_id: "AI-04".into(),
+        values: [("slot".into(), None)].into(),
+        owner: "SYSTEM".into(),
+        acl: "admin".into(),
+        attached: false,
+        mode: ApoMode::LfxGfx,
+        flags: Default::default(),
+    };
+    let raw = b"device=AI-04\nowner=SYSTEM\nacl=admin\nattached=false\nmode=LfxGfx\nexpect=true\nflags=11110\nval slot=<absent>\nconfig<<\noriginal\n>>\n";
+    assert!(journal_matches(&snapshot, b"original", true, raw));
+    assert!(!journal_matches(&snapshot, b"original", false, raw));
+    assert!(!journal_matches(&snapshot, b"changed", true, raw));
+}
+
+#[test]
+fn eq_boundary_accepts_exact_limits_and_never_dispatches_malformed_json() {
+    let mut calls = 0;
+    let exact = format!("{}{}", " ".repeat(65534), "{}");
+    let bands = format!(r#"{{"mode":"Variable","bands":[{}]}}"#,
+        vec![r#"{"freq":200,"gain":0}"#;64].join(","));
+    for (raw, status) in [
+        (r#""{}""#, 400), ("null", 400), (r#"{"preamp":01}"#, 400),
+        (r#"{"preamp":-01}"#, 400), (r#"{"preamp":1.}"#, 400),
+        (r#"{"preamp":1.e2}"#, 400), (r#"{"preamp":-.5}"#, 400),
+        (&format!("{exact} "), 400), (&exact, 200), (&bands, 200),
+        (r#"{"preset_name":"01. \"1.\" 日本語","preamp":-0.1e+2}"#, 200),
+    ] {
+        let before = calls;
+        let result = dispatch("PUT", "/api/eq", raw, |_| {
+            calls += 1;
+            Ok(Json::Null)
+        });
+        assert_eq!(result.0, status, "body length {}", raw.len());
+        assert_eq!(calls - before, usize::from(status == 200));
+        assert_eq!(audio_command("write", raw).is_ok(), status == 200);
+    }
+}
+
+#[test]
+fn ipc_preserves_strings_and_distinguishes_missing_from_null() {
+    for path in ["/api/eq", "/api/installer/start"] {
+        let method = if path == "/api/eq" { "PUT" } else { "POST" };
+        for value in [json::s("{}"), Json::Null, Json::Arr(vec![])] {
+            let input = ipc_input(method, path, Some(value.stringify()));
+            assert!(body(&input).is_err());
+        }
+    }
+    assert!(body(&ipc_input("PUT", "/api/eq", None)).is_err());
+    assert!(body(&ipc_input("GET", "/api/eq", None)).is_ok());
+    assert!(body(&ipc_input("POST", "/api/installer/start", None)).is_ok());
+}
+
+#[test]
+fn device_list_distinguishes_empty_missing_and_denied() {
+    use eqapo_core::registry::*;
+    let endpoints = vec![("render".into(), DeviceFlow::Playback, true),
+                         ("mic".into(), DeviceFlow::Capture, false)];
+    let list = collect_devices(Ok(endpoints.clone()), |id| {
+        Ok((None, (id == "render").then(|| FxPropertiesSnapshot {
+            device_id: id.into(), values: Default::default(), owner: "SYSTEM".into(),
+            acl: "admin".into(), attached: true, mode: ApoMode::SfxEfx, flags: Default::default(),
+        })))
+    }).unwrap();
+    assert_eq!(list.len(), 2);
+    assert!(list[0].attached);
+    assert_eq!(list[1].name, "mic");
+    assert!(!list[1].attached);
+    assert!(collect_devices(Ok(vec![]), |_| unreachable!()).unwrap().is_empty());
+    assert!(collect_devices(Err("WASAPI".into()), |_| unreachable!()).is_err());
+    let error = collect_devices(Ok(endpoints), |id| {
+        if id == "mic" { Err("access denied".into()) } else { Ok((None,None)) }
+    }).unwrap_err();
+    assert_eq!(error, "mic: access denied");
+}
+
+mod recovery {
+    use super::*;
+    use eqapo_core::{apply_with_rollback, audio_service::AudioHost, registry::*, AudioError, EqConfig};
+    use std::{fs, path::{Path, PathBuf}};
+
+    const ID: &str = "{0.0.0.00000000}.{00000000-0000-0000-0000-000000000004}";
+
+    fn directory(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("eqapo-{name}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        path
+    }
+
+    struct Device {
+        state: PathBuf,
+        attached: bool,
+    }
+
+    impl ApoRegistryBackend for Device {
+        fn list_devices(&self) -> Vec<AudioDevice> { unreachable!() }
+        fn snapshot(&self, id: &str) -> Result<FxPropertiesSnapshot, String> {
+            assert_eq!(id, ID);
+            Ok(FxPropertiesSnapshot {
+                device_id: id.into(), values: Default::default(), owner: "SYSTEM".into(),
+                acl: "admin".into(), attached: self.attached, mode: ApoMode::LfxGfx,
+                flags: Default::default(),
+            })
+        }
+        fn apply(&mut self, id: &str, _: ApoMode, _: &TroubleshootingFlags) -> Result<(), String> {
+            let original = &attach_files(&self.state, id)[0];
+            if !original.exists() { fs::write(original, b"original hook").unwrap(); }
+            self.attached = true;
+            Ok(())
+        }
+        fn restore(&mut self, s: &FxPropertiesSnapshot) -> Result<(), String> {
+            self.attached = s.attached;
+            Ok(())
+        }
+        fn verify_hook(&self, _: &str, expected: bool) -> Result<(), String> {
+            assert_eq!(self.attached, expected);
+            Ok(())
+        }
+        fn detach(&mut self, _: &str) -> Result<(), String> {
+            self.attached = false;
+            Ok(())
+        }
+    }
+
+    struct Audio(Reload);
+    impl AudioHost for Audio {
+        fn restart_audio_stack(&mut self, _: &str) -> Result<(), AudioError> { Ok(()) }
+        fn services_running(&self) -> bool { true }
+        fn apo_loaded(&self, id: &str) -> bool {
+            assert_eq!(id, ID);
+            self.0.loaded(&TroubleshootingFlags::default())
+        }
+        fn device_present(&self, id: &str) -> bool { id == ID }
+        fn uac_allowed(&mut self) -> Result<(), AudioError> { Ok(()) }
+    }
+
+    fn apply(device: &mut Device, audio: &mut Audio, attach: bool) -> Result<(), AudioError> {
+        let state = device.state.clone();
+        apply_with_rollback(device, audio, &state.join("config.txt"), &state, ID,
+            ApoMode::LfxGfx, &TroubleshootingFlags::default(), attach, &EqConfig::flat_15())
+    }
+
+    fn notify(audio: &mut Audio, id: &str, stage: &str, phase: &str) {
+        let guid = id.rsplit_once('.').unwrap().1;
+        audio.0.observe(ID, &format!(r#"{{"deviceGuid":"{guid}", "stage":"{stage}", "phase":"{phase}"}}"#));
+    }
+
+    fn restore(state: &Path, existed: [bool; 2]) -> Result<(), String> {
+        let seal = state.join("wizard.original");
+        let original = fs::read(&seal).unwrap();
+        let config = state.join("config.txt");
+        fs::write(&config, &original).unwrap();
+        assert_eq!(fs::read(config).unwrap(), original);
+        finish_recovery(&seal, Some((ID, existed))).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn missing_reload_rolls_back_even_with_running_services_and_matching_hook() {
+        let state = directory("reload");
+        let mut device = Device { state: state.clone(), attached: false };
+        let mut audio = Audio(Reload::default());
+        let config = state.join("config.txt");
+        fs::write(&config, b"before").unwrap();
+        let seal = state.join("transaction");
+        fs::write(&seal, b"sealed").unwrap();
+        let existed = existing_backups(&state, ID).unwrap();
+        notify(&mut audio, ID, "PreMix", "Initialize");
+        notify(&mut audio, ID, "PostMix", "ChildAPO");
+        notify(&mut audio, "different.{other}", "PostMix", "Initialize");
+        assert_eq!(apply(&mut device, &mut audio, true), Err(AudioError::VerificationFailed));
+        assert!(!device.attached);
+        assert_eq!(fs::read(&config).unwrap(), b"before");
+        finish_recovery(&seal, Some((ID, existed))).unwrap();
+        assert_eq!(existing_backups(&state, ID).unwrap(), [false, false]);
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn cancel_edit_attach_detach_uses_the_new_config() {
+        let state = directory("cancel");
+        let mut device = Device { state: state.clone(), attached: false };
+        let mut audio = Audio(Reload::default());
+        for stage in ["PreMix", "PostMix"] { notify(&mut audio, ID, stage, "Initialize"); }
+        let config = state.join("config.txt");
+        fs::write(&config, b"before").unwrap();
+        fs::write(state.join("wizard.original"), b"before").unwrap();
+        let existed = existing_backups(&state, ID).unwrap();
+        let before = device.snapshot(ID).unwrap();
+        apply(&mut device, &mut audio, true).unwrap();
+        assert_eq!(existing_backups(&state, ID).unwrap(), [true, true]);
+        device.restore(&before).unwrap();
+        restore(&state, existed).unwrap();
+        assert_eq!(existing_backups(&state, ID).unwrap(), [false, false]);
+        fs::write(&config, b"Preamp: -6 dB\r\n").unwrap();
+        apply(&mut device, &mut audio, true).unwrap();
+        apply(&mut device, &mut audio, false).unwrap();
+        assert_eq!(fs::read(&config).unwrap(), b"Preamp: -6 dB\r\n");
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn interrupted_audition_and_failed_publication_restore_before_more_work() {
+        let state = directory("audition-interrupted");
+        let config = state.join("config.txt");
+        let original = state.join("wizard.original");
+        let [fx, cfg] = attach_files(&state, ID);
+        fs::write(&fx, b"preexisting").unwrap();
+        let existed = existing_backups(&state, ID).unwrap();
+        for interrupted in [true, false] {
+            fs::write(&original, b"original").unwrap();
+            fs::write(&cfg, b"new").unwrap();
+            fs::write(&config, b"bypass").unwrap();
+            if interrupted {
+                let start = AudioCommand::Wizard("start".into(), Some(ID.into()));
+                assert!(wizard_gate(&start, false, original.exists(), || Err("readback failed".into())).is_err());
+                assert!(original.exists());
+                wizard_gate(&start, false, original.exists(), || restore(&state, existed)).unwrap();
+            } else {
+                let failed = finish_wizard_step(&state, Err("save failed".into()), || restore(&state, existed));
+                assert_eq!(failed.unwrap_err(), "save failed");
+            }
+            assert_eq!(fs::read(&config).unwrap(), b"original");
+            assert!(!original.exists());
+            assert_eq!(fs::read(&fx).unwrap(), b"preexisting");
+            assert!(!cfg.exists());
+        }
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn reopened_session_blocks_conflicting_clients_until_finished() {
+        let data = [&[1u8][..], ID.as_bytes()].concat();
+        let session = wizard_session(&data).unwrap();
+        assert_eq!(session.device_id, ID);
+        assert_eq!(session.mode_index, 1);
+        assert_eq!(session.phase.as_str(), "eq");
+        for command in [
+            AudioCommand::Write(EqConfig::flat_15()), AudioCommand::Restore,
+            AudioCommand::Apply(ID.into(), ApoMode::SfxEfx, Default::default(), true),
+            AudioCommand::Wizard("start".into(), Some(ID.into())),
+        ] {
+            assert!(wizard_gate(&command, true, true, || unreachable!()).is_err());
+            assert!(wizard_gate(&command, false, false, || unreachable!()).is_ok());
+        }
+        for action in ["confirm_heard", "report_not_heard", "cancel"] {
+            let command = AudioCommand::Wizard(action.into(), None);
+            assert!(wizard_gate(&command, true, true, || unreachable!()).is_ok());
+        }
+    }
+
+    #[test]
+    fn cleanup_is_restartable_after_each_removal_and_keeps_seal_on_failure() {
+        let state = directory("cleanup");
+        let files = ["apply.journal", "apply.journal.cfg", "transaction"].map(|p| state.join(p));
+        for interrupted in 0..3 {
+            for file in &files[interrupted..] { fs::write(file, b"record").unwrap(); }
+            if interrupted < 2 {
+                let blocked = &files[interrupted];
+                fs::remove_file(blocked).unwrap();
+                fs::create_dir(blocked).unwrap();
+                assert!(finish_recovery(&files[2], None).is_err());
+                assert!(files[2].exists());
+                fs::remove_dir(blocked).unwrap();
+            }
+            finish_recovery(&files[2], None).unwrap();
+            assert!(files.iter().all(|p| !p.exists()));
+        }
+        fs::remove_dir(state).unwrap();
+    }
+}
