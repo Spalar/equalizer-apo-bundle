@@ -1,40 +1,10 @@
 import {useEffect, useRef, useState} from 'react'
-import {api, native, recovery, editEq, writeSettings, trialOpen, isWizardActiveError, type ApplyWrite, type SettingsWrite, type WizardWrite, type EqEdit, type EqWrite, type Wizard, type Device, type Eq, type Installer, type Tray} from './api'
+import {api, native, recovery, editEq, writeSettings, trialOpen, isWizardActiveError, type ApplyWrite, type SettingsWrite, type WizardWrite, type EqEdit, type EqWrite, type Wizard, type Device, type Eq, type Tray} from './api'
 import EqualizerTab from './EqualizerTab'
 import DevicesSetupTab from './DevicesSetupTab'
 import AutoWizardModal from './AutoWizardModal'
+import InstallerView from './InstallerView'
 
-function Install({launch}:{launch:()=>void}) {
-  const [state,setState] = useState<Installer>()
-  const [busy,setBusy] = useState(false)
-  const [error,setError] = useState('')
-  async function action(step:'start'|'status'|'reset'|'launch') {
-    setBusy(true)
-    setError('')
-    try {
-      const result = await api<Installer>(`installer/${step}`,step==='status'?undefined:{})
-      setState(result)
-      if (result.launched && step==='launch' && !native) launch()
-    } catch(e) { setError(recovery(e)) }
-    finally { setBusy(false) }
-  }
-  useEffect(()=>{void action('status')},[])
-  return <main className="install">
-    <h1>EQ APO</h1>
-    <h2>Equalizer APO 1.4.2</h2>
-    <ul><li>System-wide equalizer</li><li>Restart Windows Audio without a PC reboot</li><li>Guided Auto Wizard</li></ul>
-    <p>Equalizer APO is a separate GPL-2.0 program. This installer runs its unmodified setup with /S. EQ APO is licensed under MIT.</p>
-    {state?.present&&<p>Equalizer APO is installed.</p>}
-    <progress aria-label="Installation progress" max="100" value={busy?undefined:state?.progress}/>
-    <p role="status">{busy?'Checking installation…':state?.stage}</p>
-    {(error||state?.error)&&<p role="alert">{error||state?.error}</p>}
-    <div className="row">
-      {state?.stage==='complete'?<button className="primary" disabled={busy} onClick={()=>action('launch')}>Launch App &amp; Auto Wizard</button>:
-        <button className="primary" disabled={busy} onClick={()=>action(state?'start':'status')}>{state?'Install':'Check installation'}</button>}
-      {state?.error&&<button disabled={busy} onClick={()=>action('reset')}>Reset</button>}
-    </div>
-  </main>
-}
 
 type WorkerPending = {resolve:(value:unknown)=>void, reject:(error:Error)=>void}
 let sharedWorker:SharedWorker|null = null
@@ -258,7 +228,7 @@ export default function App() {
     return ()=>document.removeEventListener('keydown',shortcut)
   })
 
-  if(installer) return <Install launch={()=>{
+  if(installer) return <InstallerView launch={()=>{
     history.replaceState(null,'','/')
     setInstaller(false);setTab(1);setWizard('start')
   }}/>

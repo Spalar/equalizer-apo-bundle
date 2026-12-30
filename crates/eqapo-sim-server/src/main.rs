@@ -345,6 +345,42 @@ mod tests {
         let engine_thread = Arc::clone(&engine);
         thread::spawn(move || serve(listener, engine_thread));
         thread::sleep(Duration::from_millis(50));
+        (engine, addr)
+    }
+
+    #[test]
+    fn installer_start_accepts_only_empty_arguments() {
+        let (engine, addr) = test_server();
+        let start = |body| http(addr, "POST", "/api/installer/start", body);
+        let before = engine.snapshot().stringify();
+        let installer = engine.installer_status().stringify();
+        for body in [
+            "{",
+            "[]",
+            "null",
+            "42",
+            r#""arg""#,
+            r#""<script>alert(1)</script>""#,
+            r#"{"args":[]}"#,
+            r#"{"evil":true}"#,
+        ] {
+            assert!(start(Some(body.as_bytes())).starts_with("HTTP/1.1 400"), "{body}");
+            assert_eq!(engine.snapshot().stringify(), before);
+            assert_eq!(engine.installer_status().stringify(), installer);
+        }
+        assert!(start(Some(&[0xff])).starts_with("HTTP/1.1 400"));
+        assert_eq!(engine.snapshot().stringify(), before);
+        assert_eq!(engine.installer_status().stringify(), installer);
+        for body in [None, Some(&b"  \n"[..]), Some(b"{}")] {
+            assert!(start(body).starts_with("HTTP/1.1 200"));
+            assert_ne!(engine.installer_status().stringify(), installer);
+            engine.installer_reset();
+        }
+    }
+
+    #[test]
+    fn http_smoke() {
+        let (_, addr) = test_server();
 
         (engine, addr)
     }
