@@ -4,7 +4,8 @@ use crate::audio_service::{
     apply_with_rollback, recover_from_journal, write_journal, AudioError, AudioHost,
 };
 use crate::config::{
-    atomic_write_config, parse_config, restore_config_bytes, serialize_config, EqConfig,
+    atomic_write_config, parse_config, restore_config_bytes, serialize_config, BandMode, EqConfig,
+    BAND15_HZ, BAND31_HZ,
 };
 use crate::json::{self, Json};
 use crate::logging::JsonLogger;
@@ -1296,7 +1297,7 @@ pub fn eq_from_json(value: &Json) -> Result<EqConfig, String> {
         let mode = v
             .as_str()
             .ok_or_else(|| "mode must be a string".to_string())?;
-        cfg.mode = crate::config::BandMode::parse(mode).ok_or_else(|| "unknown EQ mode".to_string())?;
+        cfg.mode = BandMode::parse(mode).ok_or_else(|| "unknown EQ mode".to_string())?;
     }
     if let Some(v) = obj.get("preset_name") {
         let name = v
@@ -1314,8 +1315,15 @@ pub fn eq_from_json(value: &Json) -> Result<EqConfig, String> {
         let arr = v
             .as_arr()
             .ok_or_else(|| "bands must be an array".to_string())?;
-        if arr.len() > 64 {
-            return Err("too many variable bands".into());
+        match cfg.mode {
+            BandMode::Band15 if arr.len() != BAND15_HZ.len() => {
+                return Err("Band15 requires exactly 15 bands".into());
+            }
+            BandMode::Band31 if arr.len() != BAND31_HZ.len() => {
+                return Err("Band31 requires exactly 31 bands".into());
+            }
+            BandMode::Variable if arr.len() > 64 => return Err("too many variable bands".into()),
+            _ => {}
         }
         let mut bands = Vec::new();
         for item in arr {
@@ -1334,8 +1342,8 @@ pub fn eq_from_json(value: &Json) -> Result<EqConfig, String> {
             bands.push(crate::config::Band::clamped(freq, gain, q));
         }
         cfg.bands = bands;
-    } else if cfg.mode == crate::config::BandMode::Band31 {
-        cfg.bands = crate::config::BAND31_HZ
+    } else if cfg.mode == BandMode::Band31 {
+        cfg.bands = BAND31_HZ
             .iter()
             .map(|hz| crate::config::Band::clamped(*hz, 0.0, 1.41))
             .collect();

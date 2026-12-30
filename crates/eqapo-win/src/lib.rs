@@ -199,6 +199,15 @@ pub fn parse_request(method: &str, path: &str, input: &str) -> Result<Request, S
     }
 }
 
+/// Convert the current EQ response into a tray write without read-only fields.
+pub fn tray_write_payload(mut eq: Json, bypass: bool) -> Result<String, String> {
+    let fields = eq.as_obj_mut().ok_or("Invalid EQ")?;
+    fields.remove("curve");
+    fields.remove("write_ms");
+    fields.insert("enabled".into(), json::b(!bypass));
+    Ok(eq.stringify())
+}
+
 pub fn dispatch(
     method: &str,
     path: &str,
