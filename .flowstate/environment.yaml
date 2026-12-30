@@ -7,3 +7,5 @@ services:
       - 4174
   app:
     base: node:22
+    start: node design/serve.js
+    port: 3000

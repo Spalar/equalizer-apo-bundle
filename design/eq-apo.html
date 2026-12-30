@@ -1,0 +1,473 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EQ APO design prototype</title>
+  <style>
+    :root {
+      --ink: oklch(0.24 0 0);
+      --page: oklch(0.985 0 0);
+      --raised: oklch(1 0 0);
+      --surface: oklch(0.97 0 0);
+      --ink-soft: oklch(0.45 0 0);
+      --separator: oklch(0.9 0 0);
+      --info: oklch(0.52 0.12 250);
+      --error: oklch(0.52 0.19 27);
+      --success: oklch(0.52 0.13 150);
+      --warning: oklch(0.55 0.12 70);
+      --accent-1: oklch(0.98 0.01 192);
+      --accent-2: oklch(0.955 0.09 192);
+      --accent-3: oklch(0.925 0.09 192);
+      --accent-4: oklch(0.885 0.09 192);
+      --accent-5: oklch(0.835 0.09 192);
+      --accent-6: oklch(0.77 0.09 192);
+      --accent-7: oklch(0.69 0.09 192);
+      --accent-8: oklch(0.60 0.09 192);
+      --accent-9: oklch(0.50 0.09 192);
+      --accent-10: oklch(0.45 0.09 192);
+      --accent-11: oklch(0.40 0.09 192);
+      --accent-12: oklch(0.28 0.09 192);
+      --on-accent: oklch(1 0 0);
+      --scrim: oklch(0 0 0 / 0.55);
+      --font: "Segoe UI", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --text-h1: 2rem;
+      --text-h2: 1.5rem;
+      --text-h3: 1.25rem;
+      --text-body: 1rem;
+      --text-small: 0.875rem;
+      --text-caption: 0.75rem;
+      --space-4: 0.25rem;
+      --space-8: 0.5rem;
+      --space-12: 0.75rem;
+      --space-16: 1rem;
+      --space-24: 1.5rem;
+      --space-32: 2rem;
+      --space-48: 3rem;
+      --space-64: 4rem;
+      --radius-large: 12px;
+      --radius-small: 4px;
+      --radius-medium: 8px;
+      --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+      --target: 44px;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --ink: oklch(0.94 0 0);
+        --page: oklch(0.18 0 0);
+        --raised: oklch(0.26 0 0);
+        --surface: oklch(0.22 0 0);
+        --ink-soft: oklch(0.75 0 0);
+        --separator: oklch(0.32 0 0);
+        --info: oklch(0.640 0.108 250.0);
+        --error: oklch(0.660 0.171 27.0);
+        --success: oklch(0.630 0.117 150.0);
+        --warning: oklch(0.640 0.108 70.0);
+        --accent-1: oklch(0.22 0.02 192);
+        --accent-2: oklch(0.26 0.09 192);
+        --accent-3: oklch(0.30 0.09 192);
+        --accent-4: oklch(0.34 0.09 192);
+        --accent-5: oklch(0.39 0.09 192);
+        --accent-6: oklch(0.45 0.09 192);
+        --accent-7: oklch(0.52 0.09 192);
+        --accent-8: oklch(0.60 0.09 192);
+        --accent-9: oklch(0.70 0.09 192);
+        --accent-10: oklch(0.76 0.09 192);
+        --accent-11: oklch(0.82 0.09 192);
+        --accent-12: oklch(0.92 0.09 192);
+        --on-accent: oklch(0.18 0 0);
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      * { animation: none !important; transition: none !important; }
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; background: var(--page); color: var(--ink); font: 400 var(--text-body)/1.5 var(--font); }
+    body { min-height: 100vh; }
+    .review {
+      display: flex; flex-wrap: wrap; gap: var(--space-8); padding: var(--space-12) var(--space-24);
+      border-bottom: 1px solid var(--separator); background: var(--surface);
+    }
+    .review p { margin: 0; color: var(--ink-soft); font-size: var(--text-small); align-self: center; }
+    .app { max-width: 72rem; margin: 0 auto; padding: var(--space-24); }
+    h1 { font-size: var(--text-h2); line-height: 1.2; font-weight: 600; margin: 0 0 var(--space-8); }
+    h2 { font-size: var(--text-h3); line-height: 1.2; font-weight: 600; margin: 0 0 var(--space-16); }
+    p { max-width: 65ch; }
+    .muted { color: var(--ink-soft); }
+    .row { display: flex; flex-wrap: wrap; gap: var(--space-8); align-items: center; }
+    .stack { display: grid; gap: var(--space-16); }
+    .section { display: grid; gap: var(--space-16); margin-block-start: var(--space-32); }
+    [data-component="Button"] {
+      min-height: var(--target); min-width: var(--target); padding: var(--space-8) var(--space-16);
+      border-radius: var(--radius-medium); border: 1px solid var(--accent-8); background: var(--raised);
+      color: var(--ink); font: 500 var(--text-body)/1.5 var(--font); cursor: pointer;
+      transition: background 120ms var(--ease-out), opacity 120ms var(--ease-out);
+    }
+    [data-component="Button"]:hover { background: var(--accent-3); }
+    [data-component="Button"]:active { background: var(--accent-4); }
+    [data-component="Button"]:focus-visible { outline: 2px solid var(--accent-9); outline-offset: 2px; }
+    [data-component="Button"][disabled] { opacity: 0.5; cursor: not-allowed; }
+    [data-component="Button"][aria-busy="true"] { opacity: 0.7; }
+    [data-component="Button"].primary { background: var(--accent-9); color: var(--on-accent); border-color: var(--accent-9); }
+    [data-component="Button"].primary:hover { background: var(--accent-10); }
+    [data-component="Button"].ghost { background: transparent; }
+    [data-component="Button"][aria-pressed="true"] { background: var(--accent-4); border-color: var(--accent-9); }
+    [data-component="Tabs"] { display: flex; gap: var(--space-8); border-bottom: 1px solid var(--separator); }
+    [data-component="Tabs"] [role="tab"] {
+      min-height: var(--target); padding: var(--space-8) var(--space-16); border: 0; border-bottom: 2px solid transparent;
+      background: transparent; color: var(--ink-soft); font: 500 var(--text-body)/1.5 var(--font); cursor: pointer;
+    }
+    [data-component="Tabs"] [role="tab"][aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent-9); }
+    [data-component="Tabs"] [role="tab"]:focus-visible { outline: 2px solid var(--accent-9); outline-offset: 2px; }
+    [data-component="Field"] { display: grid; gap: var(--space-8); }
+    [data-component="Field"] label { font-weight: 500; }
+    [data-component="Field"] input, [data-component="Field"] select {
+      min-height: var(--target); padding: var(--space-8) var(--space-12); border: 1px solid var(--accent-8);
+      border-radius: var(--radius-medium); background: var(--raised); color: var(--ink); font: inherit;
+    }
+    [data-component="Field"] input:focus-visible, [data-component="Field"] select:focus-visible {
+      outline: 2px solid var(--accent-9); outline-offset: 2px;
+    }
+    [data-component="Checkbox"] { display: flex; gap: var(--space-8); align-items: center; min-height: var(--target); }
+    [data-component="Checkbox"] input, input[type="radio"], input[type="range"] { accent-color: var(--accent-9); }
+    [data-component="Checkbox"] input, input[type="radio"] { width: 1.25rem; height: 1.25rem; }
+    input[type="range"] { width: 100%; min-height: var(--target); }
+    [data-component="Checkbox"] input:focus-visible { outline: 2px solid var(--accent-9); outline-offset: 2px; }
+    [data-component="Card"] {
+      background: var(--raised); border: 1px solid var(--separator); border-radius: var(--radius-large); padding: var(--space-16);
+    }
+    [data-component="Banner"] {
+      border: 1px solid var(--accent-8); border-radius: var(--radius-medium); padding: var(--space-12) var(--space-16);
+      background: var(--surface);
+    }
+    [data-component="Banner"].error { border-color: var(--error); }
+    [data-component="Banner"].ok { border-color: var(--success); }
+    [data-component="Curve"] {
+      width: 100%; height: 12rem; background: var(--surface); border: 1px solid var(--accent-8); border-radius: var(--radius-medium);
+      color: var(--accent-9);
+    }
+    [data-component="DeviceList"] { width: 100%; border-collapse: collapse; }
+    [data-component="DeviceList"] th, [data-component="DeviceList"] td {
+      text-align: start; padding: var(--space-8); border-bottom: 1px solid var(--separator); min-height: var(--target);
+    }
+    [data-component="DeviceList"] tr[aria-selected="true"] { background: var(--accent-3); }
+    [data-component="Dialog"] {
+      position: fixed; inset: 0; background: var(--scrim);
+      display: grid; place-items: center; padding: var(--space-24);
+    }
+    [data-component="Dialog"] .panel {
+      width: min(32rem, 100%); background: var(--raised); border: 1px solid var(--accent-8);
+      border-radius: var(--radius-large); padding: var(--space-24); display: grid; gap: var(--space-16);
+    }
+    [data-component="Tray"] {
+      width: min(20rem, 100%); background: var(--raised); border: 1px solid var(--accent-8);
+      border-radius: var(--radius-large); padding: var(--space-16); display: grid; gap: var(--space-8);
+    }
+    [data-component="Progress"] {
+      height: var(--space-8); background: var(--surface); border-radius: var(--radius-small); overflow: hidden;
+    }
+    [data-component="Progress"] span { display: block; height: 100%; width: 0%; background: var(--accent-9); }
+    .spread { justify-content: space-between; }
+    .plain { border: 0; padding: 0; margin: 0; }
+    .fold-body { margin-block-start: var(--space-16); }
+    .preamp { display: flex; flex-wrap: wrap; gap: var(--space-8); align-items: center; }
+    .preamp input[type="number"] { width: 6rem; }
+    .preamp input[type="range"] { flex: 1; min-width: 8rem; }
+    .bands { display: flex; flex-wrap: wrap; gap: var(--space-8); padding-block: var(--space-8); }
+    .bands label { display: grid; gap: var(--space-4); justify-items: center; min-width: 3.5rem; min-height: var(--target); font-size: var(--text-caption); }
+    .hidden { display: none; }
+    [data-component="DeviceList"] tbody.hidden { display: none; }
+    input[type="range"]:focus-visible { outline: 2px solid var(--accent-9); outline-offset: 2px; }
+    .status { font-weight: 500; }
+    @media (max-width: 640px) {
+      .app { padding: var(--space-16); }
+      [data-component="DeviceList"] thead { display: none; }
+      [data-component="DeviceList"], [data-component="DeviceList"] tbody, [data-component="DeviceList"] tr, [data-component="DeviceList"] td { display: block; width: 100%; }
+      [data-component="DeviceList"] tr { border-bottom: 1px solid var(--separator); padding-block: var(--space-8); }
+    }
+  </style>
+</head>
+<body>
+  <nav class="review" data-component="ReviewSwitch" aria-label="Prototype views">
+    <p>Prototype views</p>
+    <button data-component="Button" type="button" data-view="installer">Installer</button>
+    <button data-component="Button" type="button" data-view="equalizer">Equalizer</button>
+    <button data-component="Button" type="button" data-view="devices">Devices &amp; Setup</button>
+    <button data-component="Button" type="button" data-view="wizard">Auto Wizard</button>
+    <button data-component="Button" type="button" data-view="tray">Tray</button>
+    <button data-component="Button" type="button" data-view="empty">Empty devices</button>
+    <button data-component="Button" type="button" data-view="error">Rollback alert</button>
+  </nav>
+
+  <main class="app">
+    <section id="view-installer" class="stack">
+      <h1>EQ APO</h1>
+      <p class="muted">Version 1.0 · Windows 64-bit</p>
+      <div class="section">
+        <h2>What this installs</h2>
+        <ul>
+          <li>System-wide equalizer</li>
+          <li>Restarts Windows Audio without a PC reboot</li>
+          <li>Guided Auto Wizard</li>
+        </ul>
+        <p>Equalizer APO is a separate GPL-2.0 program. This installer runs the unmodified Equalizer APO 1.4.2 setup with /S. EQ APO itself is MIT.</p>
+        <p class="status" id="install-status">Ready to install.</p>
+        <div data-component="Progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Install progress" class="hidden" id="install-bar"><span></span></div>
+        <div class="row">
+          <button data-component="Button" class="primary" type="button" id="install-btn">Install</button>
+          <button data-component="Button" type="button" id="launch-btn" disabled>Launch App &amp; Auto Wizard</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-equalizer" class="stack hidden">
+      <header class="row spread">
+        <h1>EQ APO</h1>
+        <p class="status" id="eq-status">Processing on</p>
+      </header>
+      <div data-component="Tabs" role="tablist" aria-label="Main">
+        <button role="tab" type="button" aria-selected="true" id="tab-eq">Equalizer</button>
+        <button role="tab" type="button" aria-selected="false" id="tab-dev">Devices &amp; Setup</button>
+      </div>
+      <div role="tabpanel" aria-labelledby="tab-eq" class="stack">
+        <div data-component="Field">
+          <label for="eq-device">Device</label>
+          <select id="eq-device">
+            <option>Speakers · AI-04</option>
+            <option>Headphones · Mi Portable BT Speaker 16W</option>
+          </select>
+        </div>
+        <svg data-component="Curve" viewBox="0 0 640 192" role="img" aria-label="Frequency response, peak gain -0.6 dB, 15-band">
+          <polyline fill="none" stroke="currentColor" stroke-width="2" points="16,120 80,118 140,110 200,96 260,88 320,90 380,100 440,112 500,124 580,132 624,136"></polyline>
+        </svg>
+        <div class="row">
+          <button data-component="Button" type="button" id="bypass" aria-pressed="false">Bypass</button>
+          <div data-component="Field">
+            <label for="preamp" id="preamp-label">Preamp (dB)</label>
+            <div class="preamp">
+              <input id="preamp" type="number" value="-0.6" min="-20" max="20" step="0.1">
+              <input id="preamp-slider" type="range" min="-20" max="20" step="0.1" value="-0.6" aria-labelledby="preamp-label">
+            </div>
+          </div>
+        </div>
+        <fieldset class="stack plain">
+          <legend>Graphic EQ</legend>
+          <div class="row">
+            <label data-component="Checkbox"><input type="radio" name="bands" checked> 15-band</label>
+            <label data-component="Checkbox"><input type="radio" name="bands"> 31-band</label>
+            <label data-component="Checkbox"><input type="radio" name="bands"> variable</label>
+          </div>
+          <div class="bands" aria-label="Band gains">
+            <label>25<input type="range" min="-20" max="20" value="0" aria-label="25 Hz"></label>
+            <label>40<input type="range" min="-20" max="20" value="1" aria-label="40 Hz"></label>
+            <label>63<input type="range" min="-20" max="20" value="2" aria-label="63 Hz"></label>
+            <label>100<input type="range" min="-20" max="20" value="1" aria-label="100 Hz"></label>
+            <label>160<input type="range" min="-20" max="20" value="0" aria-label="160 Hz"></label>
+            <label>250<input type="range" min="-20" max="20" value="-1" aria-label="250 Hz"></label>
+            <label>400<input type="range" min="-20" max="20" value="-2" aria-label="400 Hz"></label>
+            <label>630<input type="range" min="-20" max="20" value="-1" aria-label="630 Hz"></label>
+            <label>1k<input type="range" min="-20" max="20" value="0" aria-label="1000 Hz"></label>
+            <label>1.6k<input type="range" min="-20" max="20" value="1" aria-label="1600 Hz"></label>
+            <label>2.5k<input type="range" min="-20" max="20" value="2" aria-label="2500 Hz"></label>
+            <label>4k<input type="range" min="-20" max="20" value="1" aria-label="4000 Hz"></label>
+            <label>6.3k<input type="range" min="-20" max="20" value="0" aria-label="6300 Hz"></label>
+            <label>10k<input type="range" min="-20" max="20" value="-1" aria-label="10000 Hz"></label>
+            <label>16k<input type="range" min="-20" max="20" value="-2" aria-label="16000 Hz"></label>
+          </div>
+        </fieldset>
+        <div data-component="Field">
+          <label for="preset">Preset</label>
+          <select id="preset"><option>Flat</option><option>Laptop speakers</option></select>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-devices" class="stack hidden">
+      <header class="row spread">
+        <h1>EQ APO</h1>
+        <p class="status">Installed on Speakers · AI-04</p>
+      </header>
+      <div data-component="Tabs" role="tablist" aria-label="Main">
+        <button role="tab" type="button" aria-selected="false" id="tab-eq-devices">Equalizer</button>
+        <button role="tab" type="button" aria-selected="true" id="tab-dev-devices">Devices &amp; Setup</button>
+      </div>
+      <div role="tabpanel" class="stack">
+        <div class="row">
+          <button data-component="Button" type="button" id="list-playback" aria-pressed="true">Playback devices</button>
+          <button data-component="Button" type="button" id="list-capture" aria-pressed="false">Capture devices</button>
+        </div>
+        <table data-component="DeviceList">
+          <thead><tr><th>Connector</th><th>Device</th><th>Status</th></tr></thead>
+          <tbody id="playback-rows">
+            <tr aria-selected="true"><td>Speakers</td><td>AI-04</td><td>Default device, APO will be installed</td></tr>
+            <tr><td>Headphones</td><td>Mi Portable BT Speaker 16W</td><td>APO can be installed</td></tr>
+            <tr><td>Headset</td><td>JBL Live 780NC Hands-Free</td><td>APO can be installed</td></tr>
+          </tbody>
+          <tbody id="capture-rows" class="hidden">
+            <tr aria-selected="true"><td>Microphone</td><td>Steam Streaming Microphone</td><td>APO can be installed</td></tr>
+            <tr><td>Headset</td><td>JBL Live 780NC Hands-Free</td><td>APO can be installed</td></tr>
+          </tbody>
+        </table>
+        <div data-component="Field">
+          <label for="apo-mode">Install mode</label>
+          <select id="apo-mode">
+            <option>Install as LFX/GFX</option>
+            <option selected>Install as SFX/MFX</option>
+            <option>Install as SFX/EFX</option>
+          </select>
+        </div>
+        <details>
+          <summary>Troubleshooting</summary>
+          <div class="stack fold-body">
+            <p class="muted">Use only if the device has problems.</p>
+            <label data-component="Checkbox"><input type="checkbox" checked> Pre-mix: Install APO</label>
+            <label data-component="Checkbox"><input type="checkbox"> Pre-mix: Use original APO</label>
+            <label data-component="Checkbox"><input type="checkbox" checked> Post-mix: Install APO</label>
+            <label data-component="Checkbox"><input type="checkbox"> Post-mix: Use original APO</label>
+            <label data-component="Checkbox"><input type="checkbox"> Allow silent buffer modification</label>
+          </div>
+        </details>
+        <p class="status" aria-live="polite" id="restart-status">Windows Audio is running.</p>
+        <div class="row">
+          <button data-component="Button" class="primary" type="button">Apply to device</button>
+          <button data-component="Button" type="button" id="restart-btn">Restart Windows Audio</button>
+          <button data-component="Button" class="ghost" type="button">Copy device command</button>
+          <button data-component="Button" class="ghost" type="button">Start Auto Wizard</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-wizard" class="hidden">
+      <div data-component="Dialog" role="dialog" aria-modal="true" aria-labelledby="wiz-title">
+        <div class="panel">
+          <h1 id="wiz-title">Auto Wizard</h1>
+          <p>Playback device: Speakers · AI-04. Mode 1 of 3: Install as LFX/GFX.</p>
+          <p>Windows Audio restarted. Play original, then play equalizer.</p>
+          <div class="row">
+            <button data-component="Button" type="button">Play original</button>
+            <button data-component="Button" type="button">Play equalizer</button>
+          </div>
+          <p>Did you hear the equalizer?</p>
+          <div class="row">
+            <button data-component="Button" class="primary" type="button">Yes</button>
+            <button data-component="Button" type="button">No</button>
+            <button data-component="Button" class="ghost" type="button">Cancel</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-tray" class="stack hidden">
+      <h1>Tray popover</h1>
+      <div data-component="Tray" role="region" aria-label="EQ APO tray">
+        <p class="status">Processing on</p>
+        <button data-component="Button" class="primary" type="button">Bypass</button>
+        <button data-component="Button" type="button">Open</button>
+        <label data-component="Checkbox"><input type="checkbox"> Launch at startup</label>
+        <button data-component="Button" class="ghost" type="button">Exit</button>
+      </div>
+    </section>
+
+    <section id="view-empty" class="stack hidden">
+      <h1>Devices &amp; Setup</h1>
+      <div data-component="Card">
+        <p>No audio devices found. Connect a playback or capture device, then refresh.</p>
+        <button data-component="Button" class="primary" type="button">Refresh</button>
+      </div>
+    </section>
+
+    <section id="view-error" class="stack hidden">
+      <h1>Auto Wizard</h1>
+      <div data-component="Banner" class="error" role="alert">
+        <p>Setup did not finish. Previous audio settings were restored.</p>
+        <p>No install mode produced a working equalizer. Open Devices &amp; Setup to try a mode yourself.</p>
+      </div>
+      <button data-component="Button" class="primary" type="button">Open Devices &amp; Setup</button>
+    </section>
+  </main>
+
+  <script>
+    const views = ["installer", "equalizer", "devices", "wizard", "tray", "empty", "error"];
+    function show(name) {
+      views.forEach((v) => document.getElementById("view-" + v).classList.toggle("hidden", v !== name));
+    }
+    document.querySelectorAll("[data-view]").forEach((btn) => btn.addEventListener("click", () => show(btn.dataset.view)));
+    document.getElementById("tab-dev").addEventListener("click", () => show("devices"));
+    document.getElementById("tab-eq").addEventListener("click", () => show("equalizer"));
+    document.getElementById("tab-eq-devices").addEventListener("click", () => show("equalizer"));
+    document.getElementById("tab-dev-devices").addEventListener("click", () => show("devices"));
+    document.getElementById("bypass").addEventListener("click", (e) => {
+      const on = e.currentTarget.getAttribute("aria-pressed") !== "true";
+      e.currentTarget.setAttribute("aria-pressed", on ? "true" : "false");
+      e.currentTarget.textContent = on ? "Bypassed" : "Bypass";
+      document.getElementById("eq-status").textContent = on ? "Bypassed" : "Processing on";
+    });
+    document.getElementById("restart-btn").addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      btn.setAttribute("aria-busy", "true");
+      document.getElementById("restart-status").textContent = "Restarting Windows Audio";
+      setTimeout(() => {
+        btn.removeAttribute("aria-busy");
+        document.getElementById("restart-status").textContent = "Windows Audio restarted.";
+      }, 400);
+    });
+    function setInstallProgress(bar, value) {
+      bar.setAttribute("aria-valuenow", String(value));
+      bar.querySelector("span").style.width = bar.getAttribute("aria-valuenow") + "%";
+    }
+    document.getElementById("install-btn").addEventListener("click", (e) => {
+      const btn = e.currentTarget;
+      const bar = document.getElementById("install-bar");
+      btn.setAttribute("aria-busy", "true");
+      btn.disabled = true;
+      bar.classList.remove("hidden");
+      setInstallProgress(bar, 62);
+      document.getElementById("install-status").textContent = "Installing Equalizer APO";
+      setTimeout(() => {
+        btn.removeAttribute("aria-busy");
+        setInstallProgress(bar, 100);
+        document.getElementById("install-status").textContent = "Install finished.";
+        document.getElementById("launch-btn").disabled = false;
+      }, 500);
+    });
+    const preamp = document.getElementById("preamp");
+    const preampSlider = document.getElementById("preamp-slider");
+    function clampPreamp(value) {
+      const n = Number(value);
+      if (!Number.isFinite(n)) return null;
+      return String(Math.min(Number(preamp.max), Math.max(Number(preamp.min), n)));
+    }
+    function syncPreamp(from, to, commit) {
+      if (!commit && from === preamp) {
+        if (from.value === "") return;
+        const live = clampPreamp(from.value);
+        if (live !== null) to.value = live;
+        return;
+      }
+      const next = clampPreamp(from.value);
+      if (next === null) {
+        from.value = to.value;
+        return;
+      }
+      from.value = next;
+      to.value = next;
+    }
+    preamp.addEventListener("input", () => syncPreamp(preamp, preampSlider, false));
+    preamp.addEventListener("change", () => syncPreamp(preamp, preampSlider, true));
+    preampSlider.addEventListener("input", () => syncPreamp(preampSlider, preamp, true));
+    function showDeviceList(capture) {
+      document.getElementById("list-playback").setAttribute("aria-pressed", capture ? "false" : "true");
+      document.getElementById("list-capture").setAttribute("aria-pressed", capture ? "true" : "false");
+      document.getElementById("playback-rows").classList.toggle("hidden", capture);
+      document.getElementById("capture-rows").classList.toggle("hidden", !capture);
+    }
+    document.getElementById("list-playback").addEventListener("click", () => showDeviceList(false));
+    document.getElementById("list-capture").addEventListener("click", () => showDeviceList(true));
+    document.addEventListener("keydown", (e) => {
+      if (e.ctrlKey && e.key === "1") show("equalizer");
+      if (e.ctrlKey && e.key === "2") show("devices");
+      if (e.key === "Escape") show("equalizer");
+    });
+  </script>
+</body>
+</html>
