@@ -122,24 +122,23 @@ fn route(engine: &SimEngine, req: &Request) -> (u16, String) {
         ("GET", "/api/installer/status") | ("GET", "/api/installer") => {
             (200, engine.installer_status().stringify())
         }
-        ("POST", "/api/installer/start") => {
-            let body = &req.body;
-            if body.len() > MAX_BODY || !std::str::from_utf8(body).is_ok_and(|s| s.trim().is_empty()) {
-                match parse_object(body) {
-                    Ok(obj) if obj.as_obj().unwrap().is_empty() => {}
-                    Ok(_) => return (400, error_json("installer start takes no arguments")),
-                    Err(e) => return (400, error_json(&e)),
-                }
-            }
-            match engine.installer_start() {
+        ("POST", "/api/installer/start") => match require_empty_body(&req.body, "start") {
+            Err(resp) => resp,
+            Ok(()) => match engine.installer_start() {
                 Ok(v) => (200, v.stringify()),
                 Err(e) => (400, error_json(&e.message())),
-            }
-        }
-        ("POST", "/api/installer/reset") => (200, engine.installer_reset().stringify()),
-        ("POST", "/api/installer/launch") => match engine.installer_launch() {
-            Ok(v) => (200, v.stringify()),
-            Err(e) => (400, error_json(&e.message())),
+            },
+        },
+        ("POST", "/api/installer/reset") => match require_empty_body(&req.body, "reset") {
+            Err(resp) => resp,
+            Ok(()) => (200, engine.installer_reset().stringify()),
+        },
+        ("POST", "/api/installer/launch") => match require_empty_body(&req.body, "launch") {
+            Err(resp) => resp,
+            Ok(()) => match engine.installer_launch() {
+                Ok(v) => (200, v.stringify()),
+                Err(e) => (400, error_json(&e.message())),
+            },
         },
         ("POST", "/api/sim/fault") => post_fault(engine, &req.body),
         ("GET", "/api/sim/state") => (200, engine.snapshot().stringify()),
@@ -310,6 +309,18 @@ fn parse_object(body: &[u8]) -> Result<Json, String> {
     Ok(value)
 }
 
+/// Accept an empty, whitespace-only, or `{}` body; reject all others with HTTP 400 JSON.
+fn require_empty_body(body: &[u8], action: &str) -> Result<(), (u16, String)> {
+    if body.len() <= MAX_BODY && std::str::from_utf8(body).is_ok_and(|s| s.trim().is_empty()) {
+        return Ok(());
+    }
+    match parse_object(body) {
+        Ok(obj) if obj.as_obj().is_some_and(|map| map.is_empty()) => Ok(()),
+        Ok(_) => Err((400, error_json(&format!("installer {action} takes no arguments")))),
+        Err(e) => Err((400, error_json(&e))),
+    }
+}
+
 fn error_json(message: &str) -> String {
     let mut obj = Json::obj();
     obj.as_obj_mut()
@@ -348,60 +359,87 @@ mod tests {
         (engine, addr)
     }
 
-    #[test]
-    fn installer_start_accepts_only_empty_arguments() {
-        let (engine, addr) = test_server();
-        let start = |body| http(addr, "POST", "/api/installer/start", body);
+    const INVALID_INSTALLER_BODIES: &[&[u8]] = &[
+        b"{",
+        b"[]",
+        b"null",
+        b"42",
+        br#""arg""#,
+        br#""<script>alert(1)</script>""#,
+        br#"{"args":[]}"#,
+        br#"{"evil":true}"#,
+        &[0xff],
+    ];
+
+    const VALID_INSTALLER_BODIES: &[Option<&[u8]>] = &[None, Some(b"  \n"), Some(b"{}")];
+
+    fn assert_rejects_installer_bodies(engine: &SimEngine, addr: std::net::SocketAddr, path: &str) {
         let before = engine.snapshot().stringify();
         let installer = engine.installer_status().stringify();
-        for body in [
-            "{",
-            "[]",
-            "null",
-            "42",
-            r#""arg""#,
-            r#""<script>alert(1)</script>""#,
-            r#"{"args":[]}"#,
-            r#"{"evil":true}"#,
-        ] {
-            assert!(start(Some(body.as_bytes())).starts_with("HTTP/1.1 400"), "{body}");
+        for body in INVALID_INSTALLER_BODIES {
+            let response = http(addr, "POST", path, Some(body));
+            assert!(response.starts_with("HTTP/1.1 400"), "{path} {body:?}: {response}");
+            assert!(response.contains("\"error\":"), "{path} {body:?}: {response}");
             assert_eq!(engine.snapshot().stringify(), before);
             assert_eq!(engine.installer_status().stringify(), installer);
         }
-        assert!(start(Some(&[0xff])).starts_with("HTTP/1.1 400"));
-        assert_eq!(engine.snapshot().stringify(), before);
-        assert_eq!(engine.installer_status().stringify(), installer);
-        for body in [None, Some(&b"  \n"[..]), Some(b"{}")] {
-            assert!(start(body).starts_with("HTTP/1.1 200"));
-            assert_ne!(engine.installer_status().stringify(), installer);
-            engine.installer_reset();
-        }
-    }
-
-    #[test]
-    fn http_smoke() {
-        let (_, addr) = test_server();
-
-        (engine, addr)
     }
 
     #[test]
     fn installer_start_accepts_only_empty_arguments() {
         let (engine, addr) = test_server();
-        let start = |body| http(addr, "POST", "/api/installer/start", body);
-        let before = engine.snapshot().stringify();
         let installer = engine.installer_status().stringify();
-        for body in ["{", "[]", "null", "42", r#""arg""#, r#"{"args":[]}"#] {
-            assert!(start(Some(body.as_bytes())).starts_with("HTTP/1.1 400"), "{body}");
-            assert_eq!(engine.snapshot().stringify(), before);
-            assert_eq!(engine.installer_status().stringify(), installer);
-        }
-        assert!(start(Some(&[0xff])).starts_with("HTTP/1.1 400"));
-        assert_eq!(engine.snapshot().stringify(), before);
-        for body in [None, Some(&b"  \n"[..]), Some(b"{}")] {
-            assert!(start(body).starts_with("HTTP/1.1 200"));
+        assert_rejects_installer_bodies(&engine, addr, "/api/installer/start");
+        for body in VALID_INSTALLER_BODIES {
+            let response = http(addr, "POST", "/api/installer/start", *body);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
             assert_ne!(engine.installer_status().stringify(), installer);
+            assert_eq!(
+                engine.installer_status().get("stage").and_then(|v| v.as_str()),
+                Some("complete")
+            );
             engine.installer_reset();
+        }
+    }
+
+    #[test]
+    fn installer_reset_accepts_only_empty_arguments() {
+        let (engine, addr) = test_server();
+        engine.installer_start().unwrap();
+        assert_rejects_installer_bodies(&engine, addr, "/api/installer/reset");
+        for body in VALID_INSTALLER_BODIES {
+            let response = http(addr, "POST", "/api/installer/reset", *body);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert_eq!(
+                engine.installer_status().get("stage").and_then(|v| v.as_str()),
+                Some("idle")
+            );
+            engine.installer_start().unwrap();
+        }
+    }
+
+    #[test]
+    fn installer_launch_accepts_only_empty_arguments() {
+        let (engine, addr) = test_server();
+        let idle_snapshot = engine.snapshot().stringify();
+        let idle_installer = engine.installer_status().stringify();
+        for body in VALID_INSTALLER_BODIES {
+            let response = http(addr, "POST", "/api/installer/launch", *body);
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+            assert_eq!(engine.snapshot().stringify(), idle_snapshot);
+            assert_eq!(engine.installer_status().stringify(), idle_installer);
+        }
+        engine.installer_start().unwrap();
+        assert_rejects_installer_bodies(&engine, addr, "/api/installer/launch");
+        for body in VALID_INSTALLER_BODIES {
+            engine.installer_reset();
+            engine.installer_start().unwrap();
+            let response = http(addr, "POST", "/api/installer/launch", *body);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+            assert_eq!(
+                engine.installer_status().get("launched").and_then(|v| v.as_bool()),
+                Some(true)
+            );
         }
     }
 

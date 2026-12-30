@@ -40,10 +40,13 @@ export default function InstallerView({launch}:{launch:()=>void}) {
   const [panel,setPanel] = useState(0)
   const [skipApo,setSkipApo] = useState(false)
   const [active,setActive] = useState(-1)
+  const [floor,setFloor] = useState(0)
   const generation = useRef(0)
 
   function remember(result:Installer) {
     setState(result)
+    if (['idle','ready','present','aborted'].includes(result.stage)) setFloor(0)
+    else if (result.stage!=='complete') setFloor(current=>Math.max(current,result.progress||0))
     if (['idle','ready','present','installing_app','installing_apo'].includes(result.stage))
       setSkipApo(result.stage==='present' || result.present)
   }
@@ -66,6 +69,7 @@ export default function InstallerView({launch}:{launch:()=>void}) {
     }
     try {
       if (operation==='start') {
+        setFloor(0)
         if (retry) {
           const reset = await api<Installer>('installer/reset',{})
           if (generation.current!==id) return
@@ -76,6 +80,7 @@ export default function InstallerView({launch}:{launch:()=>void}) {
       }
       const result = await api<Installer>(`installer/${operation}`,operation==='status'?undefined:{})
       if (generation.current!==id) return
+      if (operation==='reset') setFloor(0)
       if (!native && operation==='status' && result.launched)
         remember({...result,stage:'present',progress:0})
       else remember(result)
@@ -135,7 +140,7 @@ export default function InstallerView({launch}:{launch:()=>void}) {
         </li>
       })}
     </ol>
-    <progress aria-label="Installation progress" max="100" value={playing ? Math.max(0,active)*25 : state?.progress??0}/>
+    <progress aria-label="Installation progress" max="100" value={playing ? Math.max(floor,Math.max(0,active)*25) : state?.progress??0}/>
     <p role="status">{stage ?? 'Checking installation…'}</p>
     <p className="install-message">
       {state?.present&&!playing&&<span>Equalizer APO is installed.</span>}{' '}

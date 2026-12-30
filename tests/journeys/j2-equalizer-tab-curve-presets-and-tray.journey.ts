@@ -4,8 +4,11 @@ journey('J2', ['desktop','phone'], 'Equalizer curve, presets and tray', async ({
   const initial = await reset(request);
   const response = await page.goto('/');
   const health = await request.get('/api/health');
+  const crossOriginHealth = await request.get('/api/health', {headers: {Origin: 'http://evil.localhost'}});
   const missing = await request.get('/api/missing');
   expect(health.status()).toBe(200);
+  expect(crossOriginHealth.status()).toBe(200);
+  expect(crossOriginHealth.headers()['access-control-allow-origin']).toBeUndefined();
   expect(missing.status()).toBe(404);
   const malformed = await request.put('/api/eq',{data:'{"preamp":'});
   expect(malformed.status()).toBe(400);
@@ -14,7 +17,7 @@ journey('J2', ['desktop','phone'], 'Equalizer curve, presets and tray', async ({
   expect(oversized.status()).toBe(413);
   expect((await oversized.json()).error).toContain('64 KiB');
   expect((await snapshot(request)).config_bytes).toBe(initial.config_bytes);
-  for(const result of [response!,health,missing,malformed,oversized]) {
+  for(const result of [response!,health,crossOriginHealth,missing,malformed,oversized]) {
     const headers = result.headers();
     expect(headers['x-content-type-options']).toBe('nosniff');
     for (const directive of ['default-src','form-action','base-uri','frame-ancestors'])
