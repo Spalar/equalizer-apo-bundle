@@ -52,6 +52,8 @@ Linux checks:
 
 ## Windows bundle
 
+For a manual GitHub Actions build, set the independently reviewed source digest as the repository variable `APO_SOURCE_SHA256` or enter it in `apo_source_sha256` when you select **Actions → Build Windows Installer → Run workflow**. The input takes precedence. Download the **windows-installer** artifact from the completed run for `EqApoModern-Setup.exe`, the matching GPL-2.0 source archive, third-party notices and `Cargo.lock`. Pushing workflow updates requires **Workflows: Read and write** token permission. To undo the change, revert the workflow commit.
+
 Use a clean Windows x64 checkout with Node 22, npm, Rust MSVC, PowerShell 5.1, NSIS 3.11, Windows SDK and WebView2 Evergreen. Cargo must reach the approved sparse index at `https://index.crates.io`. Use a clean Cargo environment without configuration files or registry overrides.
 
 1. Place the official `EqualizerAPO-x64-1.4.2.exe` in `packaging/windows/payload` or `$env:PayloadDir`.
