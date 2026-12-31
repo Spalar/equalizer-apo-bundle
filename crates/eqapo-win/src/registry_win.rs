@@ -32,7 +32,7 @@ use std::{
     fs,
     path::{ Path, PathBuf },
     ptr::{ null, null_mut },
-    os::windows::fs::{ MetadataExt, OpenOptionsExt },
+    os::windows::fs::OpenOptionsExt,
     collections::BTreeMap,
 };
 
@@ -225,7 +225,8 @@ impl Key {
 }
 
 pub fn apo_present() -> Result<bool, String> {
-    Ok(Key::open(MACHINE, APO, false)?.is_some())
+    let Some(key) = Key::open(MACHINE, APO, false)? else { return Ok(false) };
+    crate::lookup_apo(&program_files()?, |name| key.get(name), check_path, |p| fs::symlink_metadata(p))
 }
 
 pub fn startup(change: Option<bool>) -> Result<bool, String> {
@@ -255,25 +256,7 @@ fn io(e: std::io::Error) -> String {
     e.to_string()
 }
 
-pub fn check_path(path: &Path) -> Result<(), String> {
-    if !path.is_absolute() ||
-        path.components().any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err("Unsafe path".into());
-    }
-    for p in path.ancestors() {
-        match fs::symlink_metadata(p) {
-            Ok(m) if (m.file_attributes() & 0x400) != 0 => {
-                return Err("Reparse point refused".into());
-            }
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(io(e));
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
+pub use crate::check_path;
 
 /// Require each existing ancestor below Program Files to be protected from swaps.
 pub(crate) fn protected_install(path: &Path) -> Result<(), String> {

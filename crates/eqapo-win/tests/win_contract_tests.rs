@@ -66,9 +66,16 @@ fn tray_discards_paths() {
     );
     assert_eq!(v, json::b(true));
 }
-#[derive(Default)]
+use std::{fs, path::{Path, PathBuf}};
+
 struct Fake {
-    present: bool,
+    root: PathBuf,
+    values: [Option<String>; 3],
+    denied: bool,
+    check: fn(&Path) -> Result<(), String>,
+    probe: fn(&Path) -> std::io::Result<fs::Metadata>,
+    skip: Option<bool>,
+    leave_missing: bool,
     digests: [u8; 4],
     events: Vec<&'static str>,
     fail: i32,
@@ -76,7 +83,13 @@ struct Fake {
 
 impl Worker for Fake {
     fn present(&self) -> Result<bool, String> {
-        Ok(self.present)
+        lookup_apo(&self.root, |name| {
+            if self.denied { return Err("Registry access denied".into()); }
+            let index = match name {
+                "InstallPath" => 0, "" => 1, "ConfigPath" => 2, _ => unreachable!(),
+            };
+            Ok(self.values[index].clone())
+        }, self.check, self.probe)
     }
 
     fn digest(&self, p: Payload) -> Result<Digest, String> {
@@ -84,9 +97,18 @@ impl Worker for Fake {
     }
 
     fn setup(&mut self, skip: bool) -> Result<i32, String> {
+        self.skip = Some(skip);
         if !skip {
             self.events.push("/S");
-            self.present = true;
+            if self.values.iter().all(|v| v.as_ref().is_none_or(|s| s.trim().is_empty())) {
+                self.values[0] = Some(self.root.join("APO").display().to_string());
+            }
+            if !self.leave_missing {
+                fs::write(self.root.join("APO/EqualizerAPO.dll"), []).unwrap();
+            }
+            if self.fail == 0 && !self.present()? {
+                return Err("APO installation was not detected".into());
+            }
         }
         self.events.push("install");
         Ok(self.fail)
@@ -103,7 +125,23 @@ fn plan() -> BundleInstallPlan {
 }
 
 fn worker() -> Fake {
-    Fake { digests: [1; 4], ..Fake::default() }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let root = std::env::temp_dir().join(format!("apo-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    fs::create_dir(&root).unwrap();
+    let dir = root.join("APO");
+    fs::create_dir(&dir).unwrap();
+    Fake {
+        root, values: [Some(dir.display().to_string()), None, None],
+        denied: false, check: check_path, probe: |p| fs::symlink_metadata(p),
+        skip: None, leave_missing: false, digests: [1; 4], events: vec![], fail: 0,
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.root).unwrap();
+    }
 }
 
 #[test]
@@ -143,13 +181,142 @@ fn failure_retry_abort_and_single_launch() {
 
 #[test]
 fn fresh_and_existing() {
-    for present in [true, false] {
+    for source in 0..3 {
+        for present in [true, false] {
+            for fail in [0, 24] {
+                let mut w = worker();
+                w.values = [Some(" ".into()), Some("".into()), None];
+                let dir = w.root.join("APO");
+                let selected = if source == 2 { dir.join("config") } else { dir.clone() };
+                w.values[source] = Some(format!("{}/", selected.display()));
+                if source < 2 {
+                    w.values[source + 1] = Some("untrusted".into());
+                }
+                if present {
+                    std::fs::write(dir.join("EqualizerAPO.dll"), []).unwrap();
+                }
+                w.fail = fail;
+                let mut p = plan();
+                let mut stages = Vec::new();
+                let result = p.start(&mut w, |s| stages.push((s.stage, s.present)));
+                assert_eq!(stages[1], (if present { "installing_app" } else { "installing_apo" }, present));
+                assert_eq!(w.skip, Some(present));
+                assert_eq!(w.events.contains(&"/S"), !present);
+                if fail == 0 {
+                    result.unwrap();
+                    assert_eq!(p.status.stage, "complete");
+                    assert!(w.present().unwrap());
+                } else {
+                    assert_eq!(result.unwrap_err(), "Setup exited with code 24");
+                    assert_eq!(p.status.exit_code, Some(24));
+                    assert_eq!(p.status.present, present);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn absent_or_stale_registry_cannot_pass_recheck() {
+    for value in [None, Some("   "), Some("APO")] {
+        for missing in [true, false] {
+            let mut w = worker();
+            if value != Some("APO") {
+                w.values[0] = value.map(String::from);
+            }
+            w.leave_missing = missing;
+            let mut p = plan();
+            let result = p.start(&mut w, |_| {});
+            assert_eq!(w.skip, Some(false));
+            if missing {
+                assert_eq!(result.unwrap_err(), "APO installation was not detected");
+                assert_eq!(w.events, ["/S"]);
+                assert!(!p.status.present);
+            } else {
+                result.unwrap();
+                assert_eq!(w.events, ["/S", "install"]);
+                assert!(w.present().unwrap());
+            }
+        }
+    }
+}
+
+fn refused(mut w: Fake) {
+    let mut p = plan();
+    assert!(p.start(&mut w, |_| {}).is_err());
+    assert_eq!(w.skip, None);
+    assert!(w.events.is_empty());
+}
+
+#[test]
+fn unsafe_paths_and_inspection_errors_stop_setup() {
+    for (source, suffix) in [(0, "APO/../other"), (1, "APO:stream"), (2, "APO/config:stream"),
+                             (2, "APO/.."), (0, "../outside")] {
         let mut w = worker();
-        w.present = present;
-        let mut p = plan();
-        p.start(&mut w, |_| {}).unwrap();
-        assert_eq!(w.events.contains(&"/S"), !present);
-        assert_eq!(w.events.last(), Some(&"install"));
+        w.values = Default::default();
+        w.values[source] = Some(w.root.join(suffix).display().to_string());
+        w.check = |_| panic!("unsafe registry path reached check_path");
+        refused(w);
+    }
+    let mut w = worker();
+    w.values[0] = Some(format!("{}-other/APO", w.root.display()));
+    refused(w);
+
+    let mut w = worker();
+    w.check = |path| {
+        assert!(path.ends_with("APO/EqualizerAPO.dll"));
+        Err("Reparse point refused".into())
+    };
+    w.probe = |_| panic!("probe after refusal");
+    refused(w);
+
+    let mut w = worker();
+    w.denied = true;
+    refused(w);
+
+    let mut w = worker();
+    w.probe = |_| Err(std::io::ErrorKind::PermissionDenied.into());
+    refused(w);
+}
+
+#[test]
+fn directory_is_not_a_dll() {
+    let w = worker();
+    std::fs::create_dir(w.root.join("APO/EqualizerAPO.dll")).unwrap();
+    assert!(!w.present().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_config_stops_setup_even_with_a_regular_dll() {
+    let outside = worker();
+    for suffix in ["", "/"] {
+        let mut w = worker();
+        let config = w.root.join("APO/config");
+        std::os::unix::fs::symlink(&outside.root, &config).unwrap();
+        fs::write(w.root.join("APO/EqualizerAPO.dll"), []).unwrap();
+        w.values = [None, None, Some(format!("{}{suffix}", config.display()))];
+        w.probe = |_| panic!("probe after linked ConfigPath");
+        assert_eq!(w.present(), Err("Reparse point refused".into()));
+        refused(w);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_and_leaf_links_stop_setup() {
+    for leaf in [true, false] {
+        let mut w = worker();
+        let dir = w.root.join("APO");
+        if leaf {
+            std::os::unix::fs::symlink("missing", dir.join("EqualizerAPO.dll")).unwrap();
+        } else {
+            let link = w.root.join("redirect");
+            std::os::unix::fs::symlink(dir, &link).unwrap();
+            w.values[0] = Some(link.display().to_string());
+        }
+        w.probe = |_| panic!("probe through link");
+        refused(w);
     }
 }
 

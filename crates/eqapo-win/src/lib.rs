@@ -21,6 +21,76 @@ pub mod scm_win;
 #[cfg(windows)]
 pub mod wasapi_win;
 
+use std::{fs, path::Path};
+
+fn reparse(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    metadata.is_symlink()
+}
+
+pub fn check_path(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() ||
+        path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Unsafe path".into());
+    }
+    // A trailing separator can make metadata lookup follow the final link.
+    let normalized: std::path::PathBuf = path.components().collect();
+    for p in normalized.ancestors() {
+        match fs::symlink_metadata(p) {
+            Ok(m) if reparse(&m) => {
+                return Err("Reparse point refused".into());
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e.to_string());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Verify the registered installation before skipping or completing silent setup.
+pub fn lookup_apo(
+    root: &Path,
+    get: impl Fn(&str) -> Result<Option<String>, String>,
+    check: impl Fn(&Path) -> Result<(), String>,
+    probe: impl FnOnce(&Path) -> std::io::Result<fs::Metadata>,
+) -> Result<bool, String> {
+    for name in ["InstallPath", "", "ConfigPath"] {
+        let Some(value) = get(name)? else { continue };
+        if value.trim().is_empty() { continue; }
+        let path = Path::new(&value);
+        let relative = path.strip_prefix(root).map_err(|_| "Outside Program Files")?;
+        if relative.to_string_lossy().contains(':') ||
+            relative.components().any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err("Unsafe APO path".into());
+        }
+        let dir = if name == "ConfigPath" {
+            check(path)?;
+            path.parent().ok_or("Invalid ConfigPath")?
+        } else {
+            path
+        };
+        if !dir.starts_with(root) { return Err("Outside Program Files".into()); }
+        let dll = dir.join("EqualizerAPO.dll");
+        check(&dll)?;
+        return match probe(&dll) {
+            Ok(m) if reparse(&m) => Err("Reparse point refused".into()),
+            Ok(m) => Ok(m.is_file()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.to_string()),
+        };
+    }
+    Ok(false)
+}
+
 pub const FLAGS: [&str; 5] = [
     "install_pre_mix",
     "use_original_pre_mix",

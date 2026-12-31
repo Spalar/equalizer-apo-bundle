@@ -34,3 +34,18 @@ Exact pins and the host lock select the Windows desktop runtime graph.
 - src-tauri/Cargo.lock
 - packaging/test-host.sh
 - packaging/host.test.mjs
+
+## Feature: installation
+
+### Decisions
+- DEC-001: Validate the full ConfigPath before taking its parent. (because: An unsafe final component would otherwise disappear.)
+
+### Constraints
+- Read machine APO registration for setup: only crates/eqapo-win/src/registry_win.rs apo_present
+- Validate the registered path and detect the APO DLL: only crates/eqapo-win/src/lib.rs lookup_apo
+- Reject reparse points along the entire path: only crates/eqapo-win/src/lib.rs check_path
+
+### Files
+- crates/eqapo-win/src/lib.rs
+- crates/eqapo-win/src/registry_win.rs
+- crates/eqapo-win/tests/win_contract_tests.rs
